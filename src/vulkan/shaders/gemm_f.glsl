@@ -86,9 +86,16 @@ void main() {
     }
     // W step kb + 1 is decoded into registers during step kb's products and stored after them (gemm_q in kernels.cu).
     uint wv[8];
-    ldw(wt, n0, 0, tid, wv);
+#if COOP
+    const uint k0 = 0, k1 = p.nk, kz = 0;
+#else
+    // Split K (gemm_f_dp, few workgroups): slice z of gl_NumWorkGroups.z sums its K steps into its own slice of y,
+    // [z][position][row] with row stride ys (gemm_red adds the slices up).
+    uint nkl = (p.nk + gl_NumWorkGroups.z - 1) / gl_NumWorkGroups.z, k0 = gl_WorkGroupID.z * nkl, k1 = min(p.nk, k0 + nkl), kz = gl_WorkGroupID.z;
+#endif
+    ldw(wt, n0, k0, tid, wv);
     stw(tid, wv);
-    for (uint kb = 0; kb < p.nk; kb++) {
+    for (uint kb = k0; kb < k1; kb++) {
         [[unroll]] for (uint q = 0; q < XM / 16; q++) {
             uint r = (tid >> 4) + 16 * q;
             vec4 v = xb[q] != ~0u ? p.x.v[xb[q] + kb * BK / 4] : vec4(0.0);
@@ -99,7 +106,7 @@ void main() {
             xs[r * PW + xc / 2] = h2(v.x, v.y); xs[r * PW + xc / 2 + 1] = h2(v.z, v.w);
         }
         barrier();
-        if (kb + 1 < p.nk) ldw(wt, n0, kb + 1, tid, wv);
+        if (kb + 1 < k1) ldw(wt, n0, kb + 1, tid, wv);
 #if COOP
         // Expert tiles are often part full; a subgroup whose 32 positions are all past cnt has nothing to multiply.
         if (sm) {
@@ -123,6 +130,8 @@ void main() {
                 [[unroll]] for (uint nt = 0; nt < 2; nt++) acc[mt][nt] = coopMatMulAdd(a[mt], b[nt], acc[mt][nt]);
         }
 #else
+        // Expert tiles are often part full: a subgroup whose 32 positions are all past cnt has nothing to multiply.
+        if (wm < cnt)
         for (uint k = 0; k < BK / 2; k++) {
             vec2 xv[2][2], wv[2][4];
             [[unroll]] for (uint m = 0; m < 2; m++) [[unroll]] for (uint e = 0; e < 2; e++) xv[m][e] = unpackHalf2x16(xs[(wm + 16 * m + RI(4 * e)) * PW + k]);
@@ -134,7 +143,7 @@ void main() {
         }
 #endif
         barrier();
-        if (kb + 1 < p.nk) stw(tid, wv);
+        if (kb + 1 < k1) stw(tid, wv);
     }
 #if COOP
     // Accumulator element i of this invocation is at row ri[i], column ci[i] (the layout is the implementation's).
@@ -148,7 +157,7 @@ void main() {
                 if (sm && mt + nt != 0) break;
                 uint r = (sm ? tm : wm + 16 * mt) + RI(i), n = n0 + (sm ? tn : wn + 16 * nt) + CI(i);
                 if (r >= cnt || n >= p.rows) continue;
-                uint o = (m0 + r) * p.ys + n;
+                uint o = (kz * p.nd + m0 + r) * p.ys + n;
                 float v = acc[mt][nt][i] * p.sc;
                 p.y.v[o] = p.act == 0 ? v : p.act == 1 ? silu(p.y.v[o]) * v : p.y.v[o] + v;
             }

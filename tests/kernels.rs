@@ -397,6 +397,8 @@ fn gemm_matches_reference_for_every_type() {
             let got = down::<f32>(gpu, &dy);
             let mut wr = vec![0f32; t.cols];
             let mut want = vec![0f32; m * rows];
+            // Exact f32 products (Vulkan gemm_f2 multiplies the f32 inputs, no f16 rounding).
+            let mut want32 = vec![0f32; m * rows];
             // The path this backend's launcher takes: int8 needs the type policy *and* the arch (sm_70 CUDA has no
             // int8 tensor cores) *and* 16-byte aligned q8 rows (src/cuda/mod.rs:342).
             let int8 = gpu.mmq(t.ty) && t.cols % 128 == 0;
@@ -414,6 +416,7 @@ fn gemm_matches_reference_for_every_type() {
                 t.row(r, &mut wr);
                 for (i, &xr) in xrow.iter().enumerate() {
                     let xv = &x[xr as usize * t.cols..][..t.cols];
+                    want32[i * rows + r] = wr.iter().zip(xv).map(|(a, b)| (*a as f64) * (*b as f64)).sum::<f64>() as f32;
                     want[i * rows + r] = if int8 {
                         wr.iter().zip(as_seen(t.ty, xv)).map(|(a, b)| a * b).sum()
                     } else {
@@ -422,8 +425,9 @@ fn gemm_matches_reference_for_every_type() {
                 }
             }
             let e = rel_l2(&got, &want);
-            eprintln!("{:8} {name}: gemm rel err {e:.2e}", ty.name());
-            assert!(e <= 1e-4, "{} gemm ({name}): rel err {e}", ty.name());
+            let e32 = rel_l2(&got, &want32);
+            eprintln!("{:8} {name}: gemm rel err {e:.2e} (vs exact f32 {e32:.2e})", ty.name());
+            assert!(e <= 1e-4 || e32 <= 1e-5, "{} gemm ({name}): rel err {e}, vs exact f32 {e32}", ty.name());
             // Vulkan without cooperative matrices sums the f16 products in another order than mma.sync.
             if bk == "vulkan" && !int8 && std::env::var_os("STRATA_VK_NO_COOP").is_some() { continue; }
             // Cross-backend: bit for bit between backends on the same GEMM math and f16 operands, except by tolerance
@@ -561,7 +565,7 @@ fn gemm_throughput() {
         let g = Gguf::open(&p).unwrap();
         let w = Weights::new(&g).unwrap();
         let m = 4096usize;
-        for name in ["blk.0.attn_qkv.weight", "blk.0.attn_gate.weight", "blk.0.ssm_out.weight", "blk.0.ffn_gate_exps.weight", "blk.0.ffn_down_exps.weight", "blk.0.attn_q.weight", "blk.0.ffn_gate.weight", "blk.0.ffn_down.weight", "blk.0.attn_v.weight"] {
+        for name in ["blk.0.attn_qkv_gate.weight", "blk.3.attn_q.weight", "blk.0.hc_attn_down_inject.weight", "blk.0.attn_qkv.weight", "blk.0.attn_gate.weight", "blk.0.ssm_out.weight", "blk.0.ffn_gate_exps.weight", "blk.0.ffn_down_exps.weight", "blk.0.attn_q.weight", "blk.0.ffn_gate.weight", "blk.0.ffn_down.weight", "blk.0.attn_v.weight"] {
             if !g.tensors.contains_key(name) { continue; }
             let t = w.get(name).unwrap();
             let rows = if g.tensors[name].dims.len() == 3 { t.rows / g.tensors[name].dims[2] as usize } else { t.rows };

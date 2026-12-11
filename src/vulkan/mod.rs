@@ -40,6 +40,8 @@ const SPV: &[(&str, &[u8])] = &[
     ("dflash2_conv", include_bytes!("spv/dflash2_conv.spv")),
     ("gemm_f", include_bytes!("spv/gemm_f.spv")),
     ("gemm_f_dp", include_bytes!("spv/gemm_f_dp.spv")),
+    ("gemm_f2", include_bytes!("spv/gemm_f2.spv")),
+    ("gemm_f2_e", include_bytes!("spv/gemm_f2.spv")),  // the same kernel for tile lists (experts), its own profile line
     ("gemm_fs", include_bytes!("spv/gemm_fs.spv")),
     ("gemmi", include_bytes!("spv/gemmi.spv")),
     ("gemmi_16", include_bytes!("spv/gemmi_16.spv")),
@@ -1100,6 +1102,46 @@ impl Vk {
         // gemmi loads q8 rows 16 bytes at a time: their stride (cols * 11 / 8) is aligned only for cols % 128 == 0.
         if f {
             if !same { q8.1 = None; }
+            // Without cooperative matrices: gemm_f2, a register-blocked f32 GEMM (128 x 128 per workgroup).
+            // STRATA_VK_GEMM2=0 keeps gemm_f_dp.
+            static GEMM2: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("STRATA_VK_GEMM2").map_or(true, |v| v != "0"));
+            if !self.0.coop && *GEMM2 {
+                let g2 = [rows.div_ceil(128), grid[1], 1];
+                let wgs = g2[0] * g2[1];
+                // Few workgroups and a long K (Qwen4's hyper-connection inject: 260 rows, 8192 columns): split K into
+                // the split-K scratch, then gemm_red sums the slices.
+                if tiles == 0 && xrow == 0 && wgs < 160 && nk >= 32 && !self.0.st().batch {
+                    let per = nd * rows * 4;
+                    let ks = (SPLIT_WG / wgs).min(8).min(nk as usize / 8).min(SPLIT_SCR / per.max(1));
+                    if ks > 1 {
+                        let scr = self.5.get_or_init(|| self.alloc(SPLIT_SCR).expect("split-K scratch")).addr();
+                        let args: [&dyn Arg; 12] = [&tiles, &wd, &x, &xrow, &scr, &(nd as u32), &(x_stride as u32), &(rows as u32), tail[0], tail[1], &0i32, tail[3]];
+                        self.run("gemm_f2", &[&spec[..], &[128u32]].concat(), [g2[0], g2[1], ks], &args)?;
+                        return self.run("gemm_red", &[], [(rows * nd).div_ceil(256), 1, 1],
+                            &[&scr, &y, &(rows as u32), &(nd as u32), &(y_stride as u32), &(ks as u32), &act]);
+                    }
+                }
+                let args: [&dyn Arg; 12] = [&tiles, &wd, &x, &xrow, &y, &(nd as u32), &(x_stride as u32), &(y_stride as u32), tail[0], tail[1], tail[2], tail[3]];
+                // Tile lists (experts): 64 positions a workgroup, each 128-tile as two halves.
+                if tiles != 0 {
+                    let spec64 = [&spec[..], &[64u32]].concat();
+                    return self.run("gemm_f2_e", &spec64, [g2[0], 2 * g2[1], 1], &args);
+                }
+                return self.run("gemm_f2", &[&spec[..], &[128u32]].concat(), g2, &args);
+            }
+            // gemm_f_dp with few workgroups and a long K (Qwen4's hyper-connection inject: 260 rows, 8192 columns):
+            // split K over ks workgroups into the split-K scratch, then gemm_red sums the slices (as gemmi_s).
+            if !self.0.coop && tiles == 0 && xrow == 0 && grid[0] * grid[1] < 160 && nk >= 32 && !self.0.st().batch {
+                let per = nd * rows * 4;
+                let ks = (SPLIT_WG / (grid[0] * grid[1])).min(8).min(nk as usize / 8).min(SPLIT_SCR / per.max(1));
+                if ks > 1 {
+                    let scr = self.5.get_or_init(|| self.alloc(SPLIT_SCR).expect("split-K scratch")).addr();
+                    let args: [&dyn Arg; 12] = [&tiles, &wd, &x, &xrow, &scr, &(nd as u32), &(x_stride as u32), &(rows as u32), tail[0], tail[1], &0i32, tail[3]];
+                    self.run("gemm_f_dp", &spec, [grid[0], grid[1], ks], &args)?;
+                    return self.run("gemm_red", &[], [(rows * nd).div_ceil(256), 1, 1],
+                        &[&scr, &y, &(rows as u32), &(nd as u32), &(y_stride as u32), &(ks as u32), &act]);
+                }
+            }
             let args: [&dyn Arg; 12] = [&tiles, &wd, &x, &xrow, &y, &(nd as u32), &(x_stride as u32), &(y_stride as u32), tail[0], tail[1], tail[2], tail[3]];
             self.run(if !self.0.coop { "gemm_f_dp" } else if sm { "gemm_fs" } else { "gemm_f" }, &spec, grid, &args)?;
             // Tile lists: gemm_f skips the tiles of at most 32 positions, which gemm_fs takes (as gemms_* on CUDA).
