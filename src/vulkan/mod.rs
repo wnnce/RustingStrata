@@ -29,6 +29,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("attn_prefill_dp", include_bytes!("spv/attn_prefill_dp.spv")),
     ("attn_prefill_llama", include_bytes!("spv/attn_prefill_llama.spv")),
     ("attn_prefill_tile", include_bytes!("spv/attn_prefill_tile.spv")),
+    ("attn_prefill_fa", include_bytes!("spv/attn_prefill_fa.spv")),
     ("attn_prefill_128", include_bytes!("spv/attn_prefill_128.spv")),
     ("attn_prefill_256", include_bytes!("spv/attn_prefill_256.spv")),
     ("conv_silu", include_bytes!("spv/conv_silu.spv")),
@@ -1757,7 +1758,13 @@ impl Backend for Vk {
         // the 3060.
         // ponytail: fixed budgets from one card; time the first slice and adapt if a slower device still resets.
         let pos = self.step_pos(step)?;
-        let default = if self.0.coop && self.0.llama == 0 { 1 << 28 } else { 1 << 25 };
+        // attn_prefill_fa (no cooperative matrices, wave32, no turbo KV): SIMT flash attention that skips the key tiles
+        // no query of a workgroup needs, so its cost follows the selected keys. STRATA_VK_FA=0 keeps attn_prefill_tile.
+        let g = nh / nkv.max(1);
+        let fa = !self.0.coop && self.0.llama == 0 && !self.0.wave64 && self.0.kv_k_mode < 4 && self.0.kv_v_mode < 4
+            && matches!(hd, 64 | 128 | 256) && g >= 1 && 32 % g == 0 && nh % nkv.max(1) == 0
+            && std::env::var("STRATA_VK_FA").map_or(true, |v| v != "0");
+        let default = if fa { 1 << 30 } else if self.0.coop && self.0.llama == 0 { 1 << 28 } else { 1 << 25 };
         let budget = std::env::var("STRATA_VK_ATTN_BUDGET").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(default);
         let per_slice = if budget == 0 { t } else { (budget / pos.saturating_add(t).max(1)).max(1).min(t) };
         let sliced = per_slice < t;
@@ -1767,6 +1774,12 @@ impl Backend for Vk {
             let qg = if qg != 0 { qg + (4 * nh * 2 * hd) as u64 * q_off as u64 } else { 0 };
             if self.0.llama != 0 {
                 return self.run("attn_prefill_llama", &[0, hd as u32], [n, nh, 1], &[&q, &kc, &vc, &qg, &out, &step, &(n as u32), &(nh as u32), &(nkv as u32), &scale, &qm, &(mw as u32), &(q_off as u32), &sink, &(win as i32)]);
+            }
+            if fa {
+                let bq = 32 / g;
+                return self.run("attn_prefill_fa", &[0, hd as u32], [n.div_ceil(bq), nkv, 1],
+                    &[&q, &kc, &vc, &qg, &out, &step, &(n as u32), &(nh as u32), &(nkv as u32), &scale, &qm, &(mw as u32),
+                      &(bq as u32), &(g as u32), &1u32, &(q_off as u32), &sink, &(win as i32)]);
             }
             if !self.0.coop {
                 if self.0.dp_tile {

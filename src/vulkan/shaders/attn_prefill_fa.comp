@@ -1,0 +1,202 @@
+#version 460
+// Prefill attention for devices without cooperative matrices, FlashAttention-2 style on plain SIMT (RDNA1 and the
+// like). One workgroup (256 threads, wave32) owns 32 rows: BQ = 32 / G queries times the G query heads that share one
+// KV head. Q (f32, scaled) stays in shared memory; the keys go by in tiles of BK = 32 whose K and then V rows (f16,
+// through ldkv_k / ldkv_v) share one buffer. Which keys form a tile:
+// - without a QSA mask, consecutive keys; a tile no query of the workgroup needs (causal limit, sliding window) is
+//   skipped without being loaded;
+// - with a QSA mask (one bit per 4-key block and query), the union of the workgroup's selected blocks, gathered 8
+//   blocks to a tile: the cost follows the selected keys, not the position (a mask spreads its 2048 keys over the
+//   whole history, so consecutive tiles would cover nearly all of it).
+// Scores: 16 lanes per row pair, each 2 rows x 2 keys (tile rows kq and kq + 16); the row max and sum reduce over those
+// 16 lanes with shuffles. Output: the same 16 lanes own the row pair's HD columns, 4-column groups interleaved over the
+// lanes (conflict-free V reads). f32 scores and accumulators, online softmax per tile.
+// Same push constants as attn_prefill_tile (bq, hper, hgroups unused: the host checks that G divides 32).
+layout(local_size_x = 256) in;
+#include "common.glsl"
+layout(constant_id = 1) const uint HD = 256;     // 64, 128 or 256
+const uint BK = 32;                              // keys per tile
+const uint KP = HD + 4;                          // padded K/V row (f16): 16 lanes reading 16 keys hit distinct banks
+const uint HD4 = HD / 4, KP4 = KP / 4;
+const uint NG = HD / 64;                         // 4-column groups per lane: HD / 4 groups over 16 lanes
+const uint INV = 0xffffffffu;
+const uint LW = 64;                              // mask words per gather batch (up to 2048 blocks)
+layout(push_constant) uniform P { F32 q; U16 kc; U16 vc; F32 qg; F32 o; I32 step; uint t; uint nh; uint nkv; float scale; U32 qm; uint mw; uint bq; uint hper; uint hgroups; uint q_off; F32 sink; int win; } p;
+shared vec4 sq[32 * HD4];          // Q rows, f32, pre-scaled
+shared f16vec4 skv[BK * KP4];      // the tile's K rows, then its V rows
+shared float sp[32 * (BK + 1)];    // P (probabilities) of the tile
+shared uint skey[BK];              // the tile's keys (absolute positions, INV for none)
+shared uint needq[64];             // dense path: per query, does it need this tile (two sets, by tile parity)
+shared uint slist[LW * 32];        // gather path: the batch's selected blocks
+shared uint sscan[8];              // gather path: per-wave counts
+
+// Per-invocation state.
+uint tid, kq, r0, r1, qa, qb, pa, pb, kvd, kvo, last_max;
+bool la, lb;
+float ma, mb, sa, sb;
+vec4 aa[NG], ab[NG];
+
+bool keep(bool live, uint key, uint pq, uint qrow) {
+    if (!live || key == INV || key > pq) return false;
+    if (p.win > 0 && key + uint(p.win) <= pq) return false;
+    if (uint64_t(p.qm) != 0 && !qsa_bit(p.qm, p.mw, p.q_off + qrow, key)) return false;
+    return true;
+}
+
+f16vec4 ld4(bool v_cache, uint key, uint c4) {
+    if (key == INV || key > last_max) return f16vec4(0.0);
+    uint off = key * kvd + kvo + 4u * c4;
+    if (v_cache) return f16vec4(float16_t(ldkv_v(p.vc, off, HD)), float16_t(ldkv_v(p.vc, off + 1u, HD)),
+                                float16_t(ldkv_v(p.vc, off + 2u, HD)), float16_t(ldkv_v(p.vc, off + 3u, HD)));
+    return f16vec4(float16_t(ldkv_k(p.kc, off, HD)), float16_t(ldkv_k(p.kc, off + 1u, HD)),
+                   float16_t(ldkv_k(p.kc, off + 2u, HD)), float16_t(ldkv_k(p.kc, off + 3u, HD)));
+}
+
+// One tile whose keys are in skey (written and made visible by the caller's barrier).
+void tile() {
+    float ninf = uintBitsToFloat(0xff800000u);
+    for (uint i = tid; i < BK * HD4; i += 256u) { uint r = i / HD4, c4 = i % HD4; skv[r * KP4 + c4] = ld4(false, skey[r], c4); }
+    barrier();
+    float s00 = 0.0, s01 = 0.0, s10 = 0.0, s11 = 0.0;
+    uint ka = kq, kb = kq + 16u;
+    for (uint d = 0; d < HD4; d++) {
+        vec4 x0 = sq[r0 * HD4 + d], x1 = sq[r1 * HD4 + d];
+        vec4 y0 = vec4(skv[ka * KP4 + d]), y1 = vec4(skv[kb * KP4 + d]);
+        s00 += dot(x0, y0); s01 += dot(x0, y1); s10 += dot(x1, y0); s11 += dot(x1, y1);
+    }
+    uint ga = skey[ka], gb = skey[kb];
+    s00 = keep(la, ga, pa, qa) ? s00 : ninf; s01 = keep(la, gb, pa, qa) ? s01 : ninf;
+    s10 = keep(lb, ga, pb, qb) ? s10 : ninf; s11 = keep(lb, gb, pb, qb) ? s11 : ninf;
+    // Online softmax over the 16 lanes of the row pair.
+    float ta = max(s00, s01), tb = max(s10, s11);
+    [[unroll]] for (uint off = 8u; off > 0u; off >>= 1) { ta = max(ta, subgroupShuffleXor(ta, off)); tb = max(tb, subgroupShuffleXor(tb, off)); }
+    float na = max(ma, ta), nb = max(mb, tb);
+    float ca = na == ninf ? 1.0 : (ma == ninf ? 0.0 : expf_(ma - na));
+    float cb = nb == ninf ? 1.0 : (mb == ninf ? 0.0 : expf_(mb - nb));
+    float p00 = s00 == ninf ? 0.0 : expf_(s00 - na), p01 = s01 == ninf ? 0.0 : expf_(s01 - na);
+    float p10 = s10 == ninf ? 0.0 : expf_(s10 - nb), p11 = s11 == ninf ? 0.0 : expf_(s11 - nb);
+    float ua = p00 + p01, ub = p10 + p11;
+    [[unroll]] for (uint off = 8u; off > 0u; off >>= 1) { ua += subgroupShuffleXor(ua, off); ub += subgroupShuffleXor(ub, off); }
+    sa = fma(sa, ca, ua); sb = fma(sb, cb, ub); ma = na; mb = nb;
+    [[unroll]] for (uint g = 0; g < NG; g++) { aa[g] *= ca; ab[g] *= cb; }
+    sp[r0 * (BK + 1u) + ka] = p00; sp[r0 * (BK + 1u) + kb] = p01;
+    sp[r1 * (BK + 1u) + ka] = p10; sp[r1 * (BK + 1u) + kb] = p11;
+    barrier();  // every lane is done with K and has written P
+    for (uint i = tid; i < BK * HD4; i += 256u) { uint r = i / HD4, c4 = i % HD4; skv[r * KP4 + c4] = ld4(true, skey[r], c4); }
+    barrier();
+    for (uint k = 0; k < BK; k++) {
+        float pa_ = sp[r0 * (BK + 1u) + k], pb_ = sp[r1 * (BK + 1u) + k];
+        [[unroll]] for (uint g = 0; g < NG; g++) {
+            vec4 v = vec4(skv[k * KP4 + kq + 16u * g]);
+            aa[g] = fma(vec4(pa_), v, aa[g]);
+            ab[g] = fma(vec4(pb_), v, ab[g]);
+        }
+    }
+    // The caller's next barrier keeps skv, sp and skey until every lane is done here.
+}
+
+void main() {
+    tid = WARP * 32u + LANE;
+    uint G = p.nh / p.nkv, BQ = 32u / G;
+    uint kvh = gl_WorkGroupID.y;
+    uint q0 = gl_WorkGroupID.x * BQ;
+    if (q0 >= p.t) return;
+    uint pos0 = uint(p.step.v[0]) + p.q_off;            // absolute position of query index 0 of this slice
+    kvd = p.nkv * HD; kvo = kvh * HD;
+    float ninf = uintBitsToFloat(0xff800000u);
+
+    // Q rows: row r = query (r / G), head (r % G) of this KV head.
+    for (uint i = tid; i < 32u * HD4; i += 256u) {
+        uint r = i / HD4, c4 = i % HD4, qi = q0 + r / G, h = kvh * G + r % G;
+        vec4 v = vec4(0.0);
+        if (qi < p.t) {
+            uint b = (qi * p.nh + h) * HD + 4u * c4;
+            v = vec4(p.q.v[b], p.q.v[b + 1], p.q.v[b + 2], p.q.v[b + 3]) * p.scale;
+        }
+        sq[i] = v;
+    }
+
+    uint rp = tid >> 4;
+    kq = tid & 15u;
+    r0 = 2u * rp; r1 = r0 + 1u;
+    qa = q0 + r0 / G; qb = q0 + r1 / G;
+    la = qa < p.t; lb = qb < p.t;
+    pa = pos0 + qa; pb = pos0 + qb;
+    uint qlast = min(q0 + BQ, p.t) - 1u;
+    last_max = pos0 + qlast;
+    uint key_lo = 0u;
+    if (p.win > 0) { uint fp = pos0 + q0; key_lo = fp + 1u > uint(p.win) ? fp + 1u - uint(p.win) : 0u; key_lo &= ~(BK - 1u); }
+    ma = ninf; mb = ninf; sa = 0.0; sb = 0.0;
+    [[unroll]] for (uint g = 0; g < NG; g++) { aa[g] = vec4(0.0); ab[g] = vec4(0.0); }
+
+    if (uint64_t(p.qm) == 0) {
+        uint par = 0u;
+        for (uint k0 = key_lo; k0 <= last_max; k0 += BK, par ^= 32u) {
+            // Two flag sets by tile parity: a skipped tile has no second barrier, so a fast lane may write the next
+            // tile's flags while a slow one still reads these.
+            if (tid < BQ) {
+                uint qi = q0 + tid, pq = pos0 + qi;
+                bool need = qi < p.t && k0 <= pq;
+                if (need && p.win > 0) need = k0 + BK - 1u + uint(p.win) > pq;
+                needq[par + tid] = need ? 1u : 0u;
+            }
+            barrier();
+            bool any = false;
+            for (uint i = 0; i < BQ; i++) any = any || needq[par + i] != 0u;
+            if (!any) continue;  // uniform: every lane read the same flags
+            if (tid < BK) skey[tid] = k0 + tid <= last_max ? k0 + tid : INV;
+            barrier();
+            tile();
+        }
+    } else {
+        uint nw = (last_max >> 7) + 1u;                 // mask words that cover keys 0 .. last_max
+        uint wlo = key_lo >> 7;
+        for (uint w0 = wlo; w0 < nw; w0 += LW) {
+            barrier();  // slist and sscan of the previous batch are no longer read
+            uint u = 0u, cnt = 0u;
+            if (tid < LW && w0 + tid < nw) {
+                for (uint i = 0; i < BQ; i++) {
+                    uint qi = q0 + i;
+                    if (qi < p.t) u |= p.qm.v[(p.q_off + qi) * p.mw + w0 + tid];
+                }
+                cnt = bitCount(u);
+            }
+            uint inc = subgroupInclusiveAdd(cnt);
+            if (LANE == 31u) sscan[WARP] = inc;
+            barrier();
+            uint base = 0u, total = 0u;
+            for (uint w = 0; w < 8u; w++) { if (w < WARP) base += sscan[w]; total += sscan[w]; }
+            if (tid < LW) {
+                uint at = base + inc - cnt, b0 = (w0 + tid) * 32u;
+                while (u != 0u) { slist[at++] = b0 + uint(findLSB(u)); u &= u - 1u; }
+            }
+            barrier();
+            for (uint t0 = 0u; t0 < total; t0 += BK / 4u) {
+                if (tid < BK) { uint j = t0 + tid / 4u; skey[tid] = j < total ? 4u * slist[j] + (tid & 3u) : INV; }
+                barrier();
+                tile();
+                barrier();  // the next tile's skey and K rows wait for every lane's P V
+            }
+        }
+    }
+
+    // Normalize, sinks, gate, store.
+    [[unroll]] for (uint which = 0; which < 2u; which++) {
+        uint r = which == 0u ? r0 : r1;
+        uint qi = q0 + r / G, h = kvh * G + r % G;
+        if (qi >= p.t) continue;
+        float m = which == 0u ? ma : mb, l = which == 0u ? sa : sb;
+        float sk = uint64_t(p.sink) != 0 ? p.sink.v[h] : ninf;
+        float M = max(m, sk), sc = m == ninf ? 0.0 : expf_(m - M);
+        float den = l * sc + (uint64_t(p.sink) == 0 ? 0.0 : expf_(sk - M));
+        float inv = den > 0.0 ? fdiv(sc, den) : 0.0;
+        [[unroll]] for (uint g = 0; g < NG; g++) {
+            vec4 a = (which == 0u ? aa[g] : ab[g]) * inv;
+            uint col = 4u * (kq + 16u * g);
+            [[unroll]] for (uint e = 0; e < 4u; e++) {
+                float gate = uint64_t(p.qg) != 0 ? sigmoid(p.qg.v[qi * p.nh * 2u * HD + h * 2u * HD + HD + col + e]) : 1.0;
+                p.o.v[qi * p.nh * HD + h * HD + col + e] = a[e] * gate;
+            }
+        }
+    }
+}
