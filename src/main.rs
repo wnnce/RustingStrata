@@ -1904,7 +1904,8 @@ enum Cmd {
         #[arg(long)]
         check: bool,
     },
-    /// OpenAI-compatible HTTP server: POST /v1/chat/completions (streaming or not), GET /v1/models, and the Anthropic
+    /// OpenAI-compatible HTTP server: POST /v1/chat/completions (streaming or not), the OpenAI Responses API (POST
+    /// /v1/responses, GET/DELETE /v1/responses/{id}, its input_items and input_tokens), GET /v1/models, and the Anthropic
     /// POST /v1/messages. One request at a time unless `--parallel`; temperature, top_k, top_p and seed are honored,
     /// greedy when left out. A request that
     /// extends the previous one's messages prefills only the new part (usage.prompt_tokens_details.cached_tokens);
@@ -5081,7 +5082,7 @@ impl Serving {
     fn wants_model(&self, q: &anyhow::Result<serve::Request>) -> bool {
         let Ok(r) = q else { return false };
         let keys = self.keys.read().unwrap();
-        r.method == "POST" && r.json && matches!(r.path.split('?').next(), Some("/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens"))
+        r.method == "POST" && r.json && matches!(r.path.split('?').next(), Some("/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens" | "/v1/responses" | "/v1/responses/input_tokens"))
             && (keys.any() || serve::host_ok(&r.host, &self.addr, &self.allowed_hosts)) && keys.who(&r.auth).is_some()
     }
     /// SIGTERM came and the requests accepted before it are answered: `serve` returns None, so the expert profile
@@ -5790,6 +5791,7 @@ fn llama_timings(l: &serve::Last) -> serde_json::Value {
 }
 
 /// The chat page, served by the connection threads of `strata serve`.
+use rusting_strata::responses;
 use rusting_strata::serve::PAGE;
 
 /// The Messages API needs the main engine: for another model the request gets a 400, and true is returned.
@@ -5869,8 +5871,10 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
     }
     let Some(who) = keys.who(&auth) else { return send(&mut w, "401 Unauthorized", json!({"error": {"message": "missing or wrong API key", "type": "invalid_api_key"}})) };
     // Customer keys may not load models, download files or read the server's stats.
-    if !who.admin && !matches!(route, "/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens" | "/v1/models" | "/tokenize" | "/detokenize") {
-        return send(&mut w, "403 Forbidden", json!({"error": {"message": "this key may use only /v1/chat/completions, /v1/messages (and count_tokens), /v1/models, /tokenize and /detokenize", "type": "permission_error"}}));
+    // A key's own stored responses are its own (`responses::get` checks the owner).
+    if !who.admin && !(matches!(route, "/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens" | "/v1/responses" | "/v1/models" | "/tokenize" | "/detokenize")
+        || route.starts_with("/v1/responses/")) {
+        return send(&mut w, "403 Forbidden", json!({"error": {"message": "this key may use only /v1/chat/completions, /v1/messages (and count_tokens), /v1/responses, /v1/models, /tokenize and /detokenize", "type": "permission_error"}}));
     }
     match (method.as_str(), route) {
         ("GET", "/api/models") => {
@@ -6020,6 +6024,49 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 Err(err) => send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
             }
         }
+        // A Responses request's prompt tokens (`POST /v1/responses/input_tokens`), as count_tokens below.
+        ("POST", "/v1/responses/input_tokens") => {
+            let Some(l) = l else { return send(&mut w, "503 Service Unavailable", json!({"error": {"message": "no model loaded", "type": "server_error"}})) };
+            if matches!(l.r, Runner::Own(_)) {
+                return send(&mut w, "400 Bad Request", json!({"error": {"message": "the Responses API is not available for this model; use /v1/chat/completions", "type": "invalid_request_error"}}));
+            }
+            let n = responses::request(&body, who.id).and_then(|q| serve::chat_request(&q.chat)).and_then(|mut req| {
+                req.default_effort(e.reasoning_effort.as_deref());
+                let (tpl, think) = l.tpl.with_effort(req.reasoning_effort.as_deref(), req.think);
+                let prompt = tpl.render(&req.messages, &req.tools, think.unwrap_or(e.think_default), req.preserve_thinking.unwrap_or(e.preserve_thinking), true);
+                let images: Vec<String> = req.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
+                Ok(if images.is_empty() { l.tok.encode(&prompt)?.len() } else {
+                    let mmproj = e.mmproj_for(&l.path);
+                    let mmproj = mmproj.as_deref().context("image input needs --mmproj")?;
+                    let (grids, hashes, _) = image_grids(mmproj, &images, false)?;
+                    let input = ImageInput { grids, embeddings: vec![], hashes };
+                    build_image_prompt(l.tok, &input, &images, &prompt)?.ids.len()
+                })
+            });
+            match n {
+                Ok(n) => send(&mut w, "200 OK", json!({"object": "response.input_tokens", "input_tokens": n})),
+                Err(err) => {
+                    let sent = send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}}));
+                    serve::exit_if_gpu_dead(&err);
+                    sent
+                }
+            }
+        }
+        // Stored responses (this server's memory, by API key): the response, its input items, deleting it.
+        (m @ ("GET" | "DELETE"), r) if r.starts_with("/v1/responses/") => {
+            let rest = &r["/v1/responses/".len()..];
+            let (id, sub) = rest.split_once('/').unwrap_or((rest, ""));
+            let query = path.split_once('?').map_or("", |x| x.1);
+            let missing = json!({"error": {"message": format!("No response found with id '{id}'."), "type": "invalid_request_error", "param": "response_id", "code": "not_found"}});
+            match (m, sub) {
+                ("GET", "") => match responses::get(id, who.id) { Some(st) => send(&mut w, "200 OK", st.response), None => send(&mut w, "404 Not Found", missing) },
+                ("GET", "input_items") => match responses::get(id, who.id) { Some(st) => send(&mut w, "200 OK", responses::input_items(&st, query)), None => send(&mut w, "404 Not Found", missing) },
+                ("DELETE", "") => if responses::delete(id, who.id) { send(&mut w, "200 OK", json!({"id": id, "object": "response.deleted", "deleted": true})) } else { send(&mut w, "404 Not Found", missing) },
+                _ => send(&mut w, "404 Not Found", json!({"error": {"message": format!("no route {method} {path}"), "type": "not_found"}})),
+            }
+        }
+        ("POST", r) if r.starts_with("/v1/responses/") && r.ends_with("/cancel") =>
+            send(&mut w, "400 Bad Request", json!({"error": {"message": "only background responses can be cancelled, and this server runs none", "type": "invalid_request_error"}})),
         // The prompt's tokens as the model would see them, template and tools included.
         ("POST", "/v1/messages/count_tokens") => {
             let Some(l) = l else { return send(&mut w, "503 Service Unavailable", json!({"error": {"message": "no model loaded", "type": "server_error"}})) };
@@ -6049,14 +6096,23 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             }
         }
         // The Anthropic Messages API (Claude Code) is translated to a chat request, and the reply back.
-        ("POST", p @ ("/v1/chat/completions" | "/v1/messages")) => {
+        ("POST", p @ ("/v1/chat/completions" | "/v1/messages" | "/v1/responses")) => {
             let anth = p == "/v1/messages";
+            // The OpenAI Responses API: translated to a chat request, and the reply back (rusting_strata::responses).
+            let resp_api = p == "/v1/responses";
             let Some(l) = l else { return send(&mut w, "503 Service Unavailable", json!({"error": {"message": "no model loaded", "type": "server_error"}})) };
             if anth && anthropic_refused(&mut w, &l.r) { return Ok(()); }
+            if resp_api && matches!(l.r, Runner::Own(_)) {
+                return send(&mut w, "400 Bad Request", json!({"error": {"message": "the Responses API is not available for this model; use /v1/chat/completions", "type": "invalid_request_error"}}));
+            }
             let mut _live = term::Live::start();
             let (r, tok, tpl, name) = (&mut l.r, &l.tok, l.tpl, l.name.as_str());
             match r { Runner::Gpu(g) => g.owner = who.id, Runner::Slot(c) => (c.owner, c.conn) = (who.id, w.try_clone().ok()), _ => {} }
-            let mut req = match if anth { serve::messages_body(&body) } else { Ok(body.clone()) }.and_then(|b| serve::chat_request(&b)) {
+            let mut rq: Option<responses::Request> = None;
+            let chat_body = if anth { serve::messages_body(&body) } else if resp_api {
+                responses::request(&body, who.id).map(|q| { let b = q.chat.clone(); rq = Some(q); b })
+            } else { Ok(body.clone()) };
+            let mut req = match chat_body.and_then(|b| serve::chat_request(&b)) {
                 Ok(q) => q,
                 Err(err) => return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
             };
@@ -6212,6 +6268,11 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             if think_open && let (Some(c), Some(close)) = (smp.limit.as_mut(), tok.token_id("</think>")) { c.after_think(close); }
             let mut think = Think::new(think_open);
             let mut blocks = AnthStream::new(think_open);  // a Messages API stream's content blocks
+            // A Responses reply's items and events, and its response object without output (as it starts or fails).
+            let rid = format!("resp_{}", responses::new_id());
+            let mut rs = responses::Stream::new(think_open, &rid, rq.as_ref().is_some_and(|q| q.summary));
+            let no_echo = serde_json::Value::Null;
+            let resp_head = |status: &str| responses::response(&rid, created, name, status, vec![], None, rq.as_ref().map_or(&no_echo, |q| &q.echo), None, None);
             let sys_ids = tok.encode(&system)?;
             let n_system = sys_ids.len();
             let (mut t0, mut t1) = (Instant::now(), Instant::now());
@@ -6251,7 +6312,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 s.stats.lock().unwrap().finish_prefill(live_prompt_len.saturating_sub(cached), (t1 - t0).as_secs_f64());
                 if serve::gone(&w) { anyhow::bail!("client closed the connection"); }
                 if req.stream {
-                    if anth {
+                    if resp_api {
+                        rs.start(&mut w, &resp_head("in_progress"))?;
+                    } else if anth {
                         sse(&mut w, json!({"type": "message_start", "message": {"id": format!("msg_{i}"), "type": "message", "role": "assistant", "model": name,
                             "content": [], "stop_reason": null, "stop_sequence": null,
                             "usage": {"input_tokens": ids.len() - cached, "cache_read_input_tokens": cached, "output_tokens": 0}}}))?;
@@ -6269,13 +6332,13 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     let t = hold.push(t);
                     if req.stream {
                         if !t.is_empty() {
-                            if !anth { send_split(&mut w, &chunk, think.feed(&t))?; } else { blocks.feed(&mut w, &t)?; }
+                            if resp_api { rs.feed(&mut w, &t)?; } else if !anth { send_split(&mut w, &chunk, think.feed(&t))?; } else { blocks.feed(&mut w, &t)?; }
                             last_stream_activity = Instant::now();
                         } else if last_stream_activity.elapsed() >= Duration::from_secs(15) {
                             w.write_all(b": keep-alive\n\n")?;
                             last_stream_activity = Instant::now();
                         }
-                        if tools && !anth && let Some(at) = call_start(&hold.text)
+                        if tools && !anth && !resp_api && let Some(at) = call_start(&hold.text)
                             && at <= hold.text.len() - hold.rest().len() {
                             for d in call_deltas(&tpl.partial_calls(&hold.text[at..], &req.tools), &mut streamed, i) {
                                 write!(w, "data: {}\n\n", chunk(json!({"tool_calls": [d]}), None))?;
@@ -6326,7 +6389,11 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     // instead of a stream that just stops (as llama-server does).
                     if req.stream && !gone {
                         let msg = format!("{err:#}");
-                        let _ = if anth { sse(&mut w, json!({"type": "error", "error": {"type": "api_error", "message": msg}})) }
+                        let _ = if resp_api {
+                            let mut f = resp_head("failed");
+                            f["error"] = json!({"code": "server_error", "message": msg});
+                            rs.end(&mut w, &f)
+                        } else if anth { sse(&mut w, json!({"type": "error", "error": {"type": "api_error", "message": msg}})) }
                             else { write!(w, "data: {}\n\n", json!({"error": {"message": msg, "type": "server_error"}})).map_err(Into::into) };
                     }
                     return Err(err);
@@ -6374,6 +6441,26 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     m
                 }
             };
+            if resp_api {
+                let q = rq.as_ref().context("a Responses request")?;
+                // Stopped by max_output_tokens: status "incomplete" (the message too).
+                let incomplete = !called && !stop;
+                rs.incomplete = incomplete;
+                let call_list: &[(String, String)] = calls.as_ref().map_or(&[][..], |c| &c.1[..]);
+                // A stream sent its text as it came; a whole reply's text goes through the same items now.
+                let (mut sink, streamed) = (std::io::sink(), req.stream);
+                let mut out_w: &mut dyn Write = if streamed { &mut w } else { &mut sink };
+                if streamed { rs.finish(&mut out_w, unsent_text)?; } else { rs.finish(&mut out_w, calls.as_ref().map_or(&hold.text, |c| &c.0))?; }
+                if call_list.is_empty() { rs.ensure_message(&mut out_w)?; }
+                rs.calls(&mut out_w, call_list)?;
+                let reasoning_tokens = if rs.reasoning().is_empty() { 0 } else { tok.encode(rs.reasoning()).map_or(0, |v| v.len()) };
+                let usage = responses::usage(ids.len(), cached, out.len(), reasoning_tokens);
+                let mut obj = responses::response(&rid, created, name, if incomplete { "incomplete" } else { "completed" }, rs.items(), Some(usage), &q.echo,
+                    incomplete.then_some("max_output_tokens"), None);
+                obj["timings"] = timings;
+                if q.store { responses::put(&rid, who.id, obj.clone(), q.items.clone(), q.history.clone()); }
+                return if streamed { rs.end(&mut w, &obj) } else { send(&mut w, "200 OK", obj) };
+            }
             if anth {
                 let reason = if called { "tool_use" } else if stop { "end_turn" } else { "max_tokens" };
                 let usage = json!({"input_tokens": ids.len() - cached, "cache_read_input_tokens": cached, "cache_creation_input_tokens": 0, "output_tokens": out.len()});
