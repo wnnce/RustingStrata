@@ -3258,3 +3258,38 @@ fn gemv_qf_shapes_match_f32() {
         }
     }
 }
+
+/// gemv_q's K split (few long rows) and rows per subgroup (many short rows) on the Qwen4 hyper-connection shapes:
+/// against the CPU product with int8 x, and gemvn (2 to 4 inputs) bit for bit against gemv.
+#[test]
+fn gemv_q_shapes_match_reference() {
+    let Some(p) = common::model_path() else { return };
+    for (bk, gpu) in common::backends() {
+        let gpu = &*gpu;
+        let g = Gguf::open(&p).unwrap();
+        let w = Weights::new(&g).unwrap();
+        for name in ["blk.0.hc_attn_down_inject.weight", "blk.0.hc_attn_up.weight", "blk.0.hc_ffn_up.weight", "output_hc_down.weight", "blk.0.ssm_out.weight"] {
+            if !g.tensors.contains_key(name) { continue; }
+            let t = w.get(name).unwrap();
+            let dt = gpu.upload(&t).unwrap();
+            let x: Vec<f32> = (0..4).flat_map(|i| xs(t.cols + i).into_iter().skip(i)).collect();
+            let dx = up(gpu, &x);
+            let mut one = vec![];
+            for i in 0..4u64 {
+                let dy = gpu.zeros::<f32>(t.rows).unwrap();
+                gpu.gemv(&dt, dx.addr() + 4 * i * t.cols as u64, dy.addr()).unwrap();
+                one.extend(down::<f32>(gpu, &dy));
+            }
+            let mut want = vec![0f32; t.rows];
+            t.matvec(&as_seen(t.ty, &x[..t.cols]), &mut want);
+            let e = rel_l2(&one[..t.rows], &want);
+            eprintln!("{bk} {:6} {name} {}x{}: rel err {e:.2e}", t.ty.name(), t.rows, t.cols);
+            assert!(e <= 1e-4, "{name}: rel err {e}");
+            for nt in 2..=4 {
+                let dy = gpu.zeros::<f32>(nt * t.rows).unwrap();
+                gpu.gemvn(&dt, dx.addr(), t.cols, dy.addr(), t.rows, nt).unwrap();
+                assert_eq!(down::<f32>(gpu, &dy), one[..nt * t.rows], "{name} gemvn nt {nt}");
+            }
+        }
+    }
+}

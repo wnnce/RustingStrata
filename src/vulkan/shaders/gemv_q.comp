@@ -27,31 +27,64 @@ void sb_step(F32 xd, U8 w, uint row, uint lane, uint s, bool full, inout precise
     }
 }
 
-void main() {
-    uint row = gl_WorkGroupID.x * 8 + WARP, lane = LANE, tot = p.rows + p.rows2;
-    load_tables();
-    if (row >= tot) return;
-    bool sec = row >= p.rows;
-    U8 w = sec ? U8(p.w2) : p.w;
-    uint lr = sec ? (row - p.rows) : row;
-    uint wrow = (!sec && uint64_t(p.ids) != 0) ? uint(p.ids.v[lr]) : lr;
+// KS > 1 (few rows, long rows): KS subgroups split a row's super-blocks and add their sums in slice order through
+// shared memory. RPW > 1 (many short rows): a subgroup takes RPW consecutive rows, so their loads overlap.
+// Both are chosen from the matrix shape only, so gemvn still equals gemv bit for bit.
+layout(constant_id = 6) const uint KS = 1;
+layout(constant_id = 7) const uint RPW = 1;
+shared float red[8][NT];
+
+void row_dot(U8 w, uint wrow, uint lane, uint s, uint s1, bool tail, out float res[NT]) {
     F32 xd = F32(uint64_t(p.xq) + NT * p.cols);
-    uint nsb = p.cols >> 8;
     precise float acc[NT];
     [[unroll]] for (uint t = 0; t < NT; t++) acc[t] = 0.0;
     // Four super-blocks per iteration so their loads overlap (kernels.cu: unroll 4); the sums keep their order.
-    uint s = 0;
     if (NT <= 4) {
-        for (; s + 4 <= nsb; s += 4) [[unroll]] for (uint j = 0; j < 4; j++) sb_step(xd, w, wrow, lane, s + j, true, acc);
+        for (; s + 4 <= s1; s += 4) [[unroll]] for (uint j = 0; j < 4; j++) sb_step(xd, w, wrow, lane, s + j, true, acc);
     }
-    for (; s + 2 <= nsb; s += 2) [[unroll]] for (uint j = 0; j < 2; j++) sb_step(xd, w, wrow, lane, s + j, true, acc);
-    for (; s < nsb; s++) sb_step(xd, w, wrow, lane, s, true, acc);
-    if ((p.cols & 255) > lane * 8) sb_step(xd, w, wrow, lane, nsb, false, acc);
-    F32 y = sec ? F32(p.y2) : p.y;
-    uint ys = sec ? p.rows2 : p.ys;
-    float sc = sec ? p.sc2 : p.sc1;
-    [[unroll]] for (uint t = 0; t < NT; t++) {
-        float a = warp_sum(acc[t]);
-        if (lane == 0) y.v[t * ys + lr] = a * sc;
+    for (; s + 2 <= s1; s += 2) [[unroll]] for (uint j = 0; j < 2; j++) sb_step(xd, w, wrow, lane, s + j, true, acc);
+    for (; s < s1; s++) sb_step(xd, w, wrow, lane, s, true, acc);
+    if (tail && (p.cols & 255) > lane * 8) sb_step(xd, w, wrow, lane, s1, false, acc);
+    [[unroll]] for (uint t = 0; t < NT; t++) res[t] = acc[t];
+}
+
+void main() {
+    uint lane = LANE, tot = p.rows + p.rows2, nsb = p.cols >> 8;
+    load_tables();
+    uint rg = WARP / KS, ks = WARP % KS;
+    [[unroll]] for (uint rr = 0; rr < RPW; rr++) {
+        uint row = (gl_WorkGroupID.x * (8 / KS) + rg) * RPW + rr;
+        bool live = row < tot;
+        uint rowc = live ? row : tot - 1;
+        bool sec = rowc >= p.rows;
+        U8 w = sec ? U8(p.w2) : p.w;
+        uint lr = sec ? (rowc - p.rows) : rowc;
+        uint wrow = (!sec && uint64_t(p.ids) != 0) ? uint(p.ids.v[lr]) : lr;
+        uint per = (nsb + KS - 1) / KS, s0 = min(nsb, ks * per), s1 = min(nsb, s0 + per);
+        float acc[NT];
+        row_dot(w, wrow, lane, s0, s1, ks == KS - 1, acc);
+        F32 y = sec ? F32(p.y2) : p.y;
+        uint ys = sec ? p.rows2 : p.ys;
+        float sc = sec ? p.sc2 : p.sc1;
+        if (KS == 1) {
+            [[unroll]] for (uint t = 0; t < NT; t++) {
+                float a = warp_sum(acc[t]);
+                if (lane == 0 && live) y.v[t * ys + lr] = a * sc;
+            }
+        } else {
+            [[unroll]] for (uint t = 0; t < NT; t++) {
+                float a = warp_sum(acc[t]);
+                if (lane == 0) red[WARP][t] = a;
+            }
+            barrier();
+            if (ks == 0 && lane == 0 && live) {
+                [[unroll]] for (uint t = 0; t < NT; t++) {
+                    float a = 0.0;
+                    for (uint k = 0; k < KS; k++) a += red[WARP + k][t];
+                    y.v[t * ys + lr] = a * sc;
+                }
+            }
+            barrier();
+        }
     }
 }

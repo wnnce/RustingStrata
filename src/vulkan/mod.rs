@@ -1030,6 +1030,14 @@ impl Vk {
                 ("moe_down_combine", Some(11)) => "moe_down_combine:Q3_K",
                 _ => name,
             };
+            // STRATA_VK_PROF=shape: one line per kernel, type and grid (interned once each).
+            static SHAPE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("STRATA_VK_PROF").is_ok_and(|v| v == "shape"));
+            static LABELS: std::sync::LazyLock<Mutex<HashMap<String, &'static str>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+            let label = if *SHAPE {
+                let k = format!("{label}{}{:?}", spec.get(1).filter(|_| !label.contains(':')).map_or(String::new(), |t| format!(":t{t}")), groups);
+                let mut m = LABELS.lock().unwrap();
+                *m.entry(k.clone()).or_insert_with(|| Box::leak(k.into_boxed_str()))
+            } else { label };
             unsafe { d.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *qp, 2 * names.len() as u32 + 1) }; names.push(label); } } }
         Ok(())
     }
@@ -1079,6 +1087,18 @@ impl Vk {
 }
 
 impl Vk {
+    /// gemv_q's K split and rows per subgroup (specialization constants 6, 7) for a matrix of `rows` rows of `cols`:
+    /// few long rows (Qwen4 hyper-connection down/inject, 260 x 8192: 33 workgroups) split K over up to 8 subgroups;
+    /// many short rows (its up, 8192 x 256: one super-block a row) take 4 rows a subgroup.
+    fn gemv_shape(&self, rows: usize, cols: usize) -> [u32; 2] {
+        static OFF: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("STRATA_VK_GEMV_SHAPE").is_ok_and(|v| v == "0"));
+        if *OFF || self.0.wave64 { return [1, 1]; }
+        let nsb = cols / 256;
+        let mut ks = 1usize;
+        while ks < 8 && rows.div_ceil(8 / ks) < 144 && nsb / (2 * ks) >= 4 { ks *= 2; }
+        let rpw = if ks == 1 && nsb <= 2 && rows >= 4096 { 4 } else { 1 };
+        [ks as u32, rpw as u32]
+    }
     /// gemv_qf: R rows per subgroup (4 for tall matrices), KS subgroups splitting K when the rows are few.
     fn gemv_qf(&self, w: &GpuTensor, x: u64, x_stride: usize, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()> {
         let rows = w.rows;
@@ -1544,7 +1564,9 @@ impl Backend for Vk {
             self.quant_xq(x, x_stride, w.cols, nt, self.1.addr())?;
             self.1.addr()
         };
-        self.run("gemv_q", &spec, [w.rows.div_ceil(8), 1, 1], &[&w.ptr, &xq, &y, &0u64, &0u64, &0u64, &(y_stride as u32), &(w.rows as u32), &0u32, &nc, &w.scale, &1.0f32])
+        let sh = self.gemv_shape(w.rows, w.cols);
+        let spec = [&spec[..], &sh[..]].concat();
+        self.run("gemv_q", &spec, [w.rows.div_ceil(8 / sh[0] as usize * sh[1] as usize), 1, 1], &[&w.ptr, &xq, &y, &0u64, &0u64, &0u64, &(y_stride as u32), &(w.rows as u32), &0u32, &nc, &w.scale, &1.0f32])
     }
     fn gemvq2(&self, a: &GpuTensor, b: &GpuTensor, x: u64, x_stride: usize, xq: u64, ya: u64, yb: u64, nt: usize) -> anyhow::Result<()> {
         if xq == 0 && self.float_gemv(a.ty, a.cols, nt) && self.float_gemv(b.ty, b.cols, nt) {
@@ -1562,7 +1584,9 @@ impl Backend for Vk {
             self.quant_xq(x, x_stride, a.cols, nt, self.1.addr())?;
             self.1.addr()
         };
-        self.run("gemv_q", &spec, [(a.rows + b.rows).div_ceil(8), 1, 1],
+        let sh = self.gemv_shape(a.rows + b.rows, a.cols);
+        let spec = [&spec[..], &sh[..]].concat();
+        self.run("gemv_q", &spec, [(a.rows + b.rows).div_ceil(8 / sh[0] as usize * sh[1] as usize), 1, 1],
             &[&a.ptr, &xq, &ya, &b.ptr, &yb, &0u64, &(a.rows as u32), &(a.rows as u32), &(b.rows as u32), &nc, &a.scale, &b.scale])
     }
     fn float_gemv(&self, ty: GgmlType, cols: usize, nt: usize) -> bool {
@@ -1581,7 +1605,9 @@ impl Backend for Vk {
             self.quant_xq(x, x_stride, w.cols, nt, self.1.addr())?;
             self.1.addr()
         };
-        self.run("gemv_q", &spec, [n_rows.div_ceil(8), 1, 1], &[&w.ptr, &xq, &y, &0u64, &0u64, &ids, &(n_rows as u32), &(n_rows as u32), &0u32, &nc, &w.scale, &1.0f32])
+        let sh = self.gemv_shape(n_rows, w.cols);
+        let spec = [&spec[..], &sh[..]].concat();
+        self.run("gemv_q", &spec, [n_rows.div_ceil(8 / sh[0] as usize * sh[1] as usize), 1, 1], &[&w.ptr, &xq, &y, &0u64, &0u64, &ids, &(n_rows as u32), &(n_rows as u32), &0u32, &nc, &w.scale, &1.0f32])
     }
     fn moe_gemv(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64) -> anyhow::Result<()> {
         self.moe_gemv_nm(ty, rows, cols, w, stride, ids, k, x, x_stride, xg, y, pair, xq, k / xg.max(1))
