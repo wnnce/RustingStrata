@@ -60,11 +60,15 @@ fn dequant_and_gemv_match_reference_for_every_type() {
             let mut want = vec![0f32; t.rows];
             t.matvec(&as_seen(ty, &x), &mut want);
             let e = rel_l2(&got, &want);
+            // Exact f32 x (Vulkan gemv_qf reads x without quantizing it).
+            let mut want32 = vec![0f32; t.rows];
+            t.matvec(&x, &mut want32);
+            let e32 = rel_l2(&got, &want32);
             let bits = first.get(name).map_or(String::new(), |f: &Vec<f32>| {
                 format!(", {} of {} differ from the first backend", got.iter().zip(f).filter(|(a, b)| a.to_bits() != b.to_bits()).count(), f.len())
             });
-            eprintln!("{:8} {name}: dequant max diff {diff:.2e}, gemv rel err {e:.2e}{bits}", ty.name());
-            assert!(e <= 1e-4, "{} gemv ({name}): rel err {e}", ty.name());
+            eprintln!("{:8} {name}: dequant max diff {diff:.2e}, gemv rel err {e:.2e} (vs exact f32 x {e32:.2e}){bits}", ty.name());
+            assert!(e <= 1e-4 || e32 <= 1e-5, "{} gemv ({name}): rel err {e}, vs exact f32 x {e32}", ty.name());
             first.entry(name.clone()).or_insert(got);
         }
         assert!(seen.len() >= 10 || !common::is_default_model(&p), "types covered: {seen:?}");
@@ -167,6 +171,8 @@ fn gemvn_matches_gemv() {
             let dx = up(gpu, &x);
             let zx = up(gpu, &vec![0f32; x.len()]);
             let xin = if ty.float_x() { dx.addr() } else { zx.addr() };
+            // An f32-input GEMV (Vulkan gemv_qf) reads x as is: the pre-quantized (xq) paths stay integer and differ.
+            let fp = gpu.float_gemv(t.ty, t.cols, 1);
             let mut want = vec![];
             for i in 0..6u64 {
                 let dy = gpu.zeros::<f32>(t.rows).unwrap();
@@ -177,6 +183,14 @@ fn gemvn_matches_gemv() {
                 let dy = gpu.zeros::<f32>(nt * t.rows).unwrap();
                 gpu.gemvn(&dt, dx.addr(), t.cols, dy.addr(), t.rows, nt).unwrap();
                 assert_eq!(down::<f32>(gpu, &dy), want[..nt * t.rows], "{} {name} nt {nt}", ty.name());
+                if fp {
+                    // gemvq2 with xq 0 takes the f32 path for both matrices.
+                    let (dy, dz) = (gpu.zeros::<f32>(nt * t.rows).unwrap(), gpu.zeros::<f32>(nt * t.rows).unwrap());
+                    gpu.gemvq2(&dt, &dt, dx.addr(), t.cols, 0, dy.addr(), dz.addr(), nt).unwrap();
+                    assert_eq!(down::<f32>(gpu, &dy), want[..nt * t.rows], "{} {name} f32 gemvq2 a nt {nt}", ty.name());
+                    assert_eq!(down::<f32>(gpu, &dz), want[..nt * t.rows], "{} {name} f32 gemvq2 b nt {nt}", ty.name());
+                    continue;
+                }
                 let xq = gpu.zeros::<u8>(nt * t.cols * 9 / 8).unwrap();
                 gpu.quant_xq(dx.addr(), t.cols, t.cols, nt, xq.addr()).unwrap();
                 let dy = gpu.zeros::<f32>(nt * t.rows).unwrap();
@@ -201,8 +215,8 @@ fn gemvn_matches_gemv() {
             gpu.quant_xq(dx.addr(), t.cols, t.cols, 1, xq.addr()).unwrap();
             gpu.moe_gemv(t.ty, t.rows, t.cols, dt.ptr, 0, zid.addr(), 1, dx.addr(), t.cols, 1, dy.addr(), Some((0, 4 * t.rows as i64)), xq.addr()).unwrap();
             let got = down::<f32>(gpu, &dy);
-            assert!(got[..t.rows] == want[..t.rows] && got[t.rows..] == want[..t.rows], "{} {name} paired moe_gemv", ty.name());
-            if gpu.supports_gemv_rows() && !matches!(t.ty, rusting_strata::quant::GgmlType::F32 | rusting_strata::quant::GgmlType::BF16) && t.rows >= 6 {
+            assert!(fp || (got[..t.rows] == want[..t.rows] && got[t.rows..] == want[..t.rows]), "{} {name} paired moe_gemv", ty.name());
+            if !fp && gpu.supports_gemv_rows() && !matches!(t.ty, rusting_strata::quant::GgmlType::F32 | rusting_strata::quant::GgmlType::BF16) && t.rows >= 6 {
                 let subset: Vec<i32> = (0..t.rows as i32).step_by(3).collect();
                 let (dsub, dys) = (up(gpu, &subset), gpu.zeros::<f32>(subset.len()).unwrap());
                 gpu.gemv_rows(&dt, dx.addr(), dsub.addr(), subset.len(), dys.addr()).unwrap();
@@ -3206,5 +3220,41 @@ fn topk_rows_matches_host() {
         assert!(gpu.topk_rows(small.addr(), 64, 1, 33).unwrap().is_none(), "{bk} k > 32 must return None");
         assert!(gpu.topk_rows(small.addr(), 4, 17, 1).unwrap().is_none(), "{bk} rows > 16 must return None");
         assert!(gpu.topk_rows(small.addr(), 8, 1, 0).unwrap().is_none(), "{bk} k == 0 must return None");
+    }
+}
+
+/// Vulkan gemv_qf (f32-input GEMV) on the shapes decode runs: tall, wide and few-row (split K) matrices of Q8_0, Q5_K
+/// and Q6_K against the exact f32 product, and gemvn (2 to 4 inputs) bit for bit against gemv.
+#[test]
+fn gemv_qf_shapes_match_f32() {
+    let Some(p) = common::model_path() else { return };
+    for (bk, gpu) in common::backends() {
+        let gpu = &*gpu;
+        let g = Gguf::open(&p).unwrap();
+        let w = Weights::new(&g).unwrap();
+        for name in ["blk.3.attn_q.weight", "blk.0.ssm_out.weight", "blk.0.hc_attn_down_inject.weight", "blk.0.attn_qkv_gate.weight", "output.weight"] {
+            if !g.tensors.contains_key(name) { continue; }
+            let t = w.get(name).unwrap();
+            if !gpu.float_gemv(t.ty, t.cols, 1) { eprintln!("{bk} {name}: no f32 gemv"); continue; }
+            let dt = gpu.upload(&t).unwrap();
+            let x: Vec<f32> = (0..4).flat_map(|i| xs(t.cols + i).into_iter().skip(i)).collect();
+            let dx = up(gpu, &x);
+            let mut one = vec![];
+            for i in 0..4u64 {
+                let dy = gpu.zeros::<f32>(t.rows).unwrap();
+                gpu.gemv(&dt, dx.addr() + 4 * i * t.cols as u64, dy.addr()).unwrap();
+                one.extend(down::<f32>(gpu, &dy));
+            }
+            let mut want = vec![0f32; t.rows];
+            t.matvec(&x[..t.cols], &mut want);
+            let e = rel_l2(&one[..t.rows], &want);
+            eprintln!("{bk} {:6} {name} {}x{}: rel err vs exact f32 {e:.2e}", t.ty.name(), t.rows, t.cols);
+            assert!(e <= 1e-5, "{name}: rel err {e}");
+            for nt in 2..=4 {
+                let dy = gpu.zeros::<f32>(nt * t.rows).unwrap();
+                gpu.gemvn(&dt, dx.addr(), t.cols, dy.addr(), t.rows, nt).unwrap();
+                assert_eq!(down::<f32>(gpu, &dy), one[..nt * t.rows], "{name} gemvn nt {nt}");
+            }
+        }
     }
 }

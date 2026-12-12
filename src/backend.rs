@@ -375,6 +375,9 @@ pub trait Backend: Send {
     }
     /// Whether this backend supports indexed-row GEMV (`gemv_rows`).
     fn supports_gemv_rows(&self) -> bool { false }
+    /// The backend has an f32-input GEMV for `ty` (`gemvq` with `xq` 0 then reads x as is, no int8 quantization):
+    /// callers whose x is valid pass `xq` 0 to take it.
+    fn float_gemv(&self, _ty: GgmlType, _cols: usize, _nt: usize) -> bool { false }
     /// `y[i] = W[ids[i]] x` for `i < n_rows` (indexed subset of rows of `w`).
     fn gemv_rows(&self, _w: &GpuTensor, _x: u64, _ids: u64, _n_rows: usize, _y: u64) -> anyhow::Result<()> {
         anyhow::bail!("gemv_rows unsupported on this backend")

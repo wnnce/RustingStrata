@@ -53,6 +53,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("gemmi_s2_16", include_bytes!("spv/gemmi_s2_16.spv")),
     ("gemv_f", include_bytes!("spv/gemv_f.spv")),
     ("gemv_q", include_bytes!("spv/gemv_q.spv")),
+    ("gemv_qf", include_bytes!("spv/gemv_qf.spv")),
     ("hadamard", include_bytes!("spv/hadamard.spv")),
     ("hc_mix", include_bytes!("spv/hc_mix.spv")),
     ("hc_silu", include_bytes!("spv/hc_silu.spv")),
@@ -208,6 +209,11 @@ struct Inner {
     /// Without int8 cooperative matrices, GEMMs of quantized weights run as gemmi_dp (int8 dot products), else as
     /// gemm_f_dp (`gemm_raw`): false without hardware int8 dot products, except on RADV.
     dp4: bool,
+    /// gemv_qf (f32-input GEMV for Q8_0 / Q5_K / Q6_K): opt-in with STRATA_VK_QF=1, on devices without a hardware
+    /// int8 dot product and wave32. More exact (x is not quantized), but on RX 5700 (RDNA1) it was slower than
+    /// gemv_q except Q5_K with one input: f32 x costs 4x the cache traffic of int8 xq, so 2-4 inputs lose (nt 3:
+    /// ssm_out 79 vs 38 us, lm head 2.74 vs 2.04 ms).
+    fgemv: bool,
     /// VK_AMD_device_coherent_memory is enabled (the mailbox uses `BAR_AMD`).
     amd_coherent: bool,
     /// An AMD GPU without it: the CPU expert mailbox cannot work (the GPU caches it), so a timeout names the fix.
@@ -476,6 +482,7 @@ impl Vk {
             Some(_) => true,
             None => idp.integer_dot_product4x8_bit_packed_signed_accelerated != 0 || drv.driver_id == vk::DriverId::MESA_RADV,
         };
+        let fgemv_hw = idp.integer_dot_product4x8_bit_packed_signed_accelerated == 0;
         // The tiled fallback needs a 1024-thread workgroup and 32 KB of shared memory (see attn_prefill_tile.comp).
         let dev_props = unsafe { instance.get_physical_device_properties(pd) };
         let limits = dev_props.limits;
@@ -583,7 +590,7 @@ impl Vk {
         let ts_period = limits.timestamp_period;
         let rcp_d = dev_props.vendor_id == 0x1002;
         let gqa1 = rcp_d && drv.driver_id != vk::DriverId::MESA_RADV && std::env::var_os("STRATA_ATT_GQA_MIN").is_none();
-        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, rcp_d, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, rcp_d, gqa1, coop, dp_tile, coop_i8, dp4, fgemv: fgemv_hw && !wave64 && std::env::var("STRATA_VK_QF").is_ok_and(|v| v == "1"), amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -1060,6 +1067,23 @@ impl Vk {
 }
 
 impl Vk {
+    /// gemv_qf: R rows per subgroup (4 for tall matrices), KS subgroups splitting K when the rows are few.
+    fn gemv_qf(&self, w: &GpuTensor, x: u64, x_stride: usize, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()> {
+        let rows = w.rows;
+        let r = if rows >= 8192 { 4 } else if rows >= 2048 { 2 } else { 1 };
+        let units = w.cols / 32;
+        let mut ks = 1usize;
+        while ks < 8 && rows.div_ceil((8 / ks) * r) < 128 && units / (2 * ks) >= 32 { ks *= 2; }
+        // Up to 4 inputs per dispatch; each input sums in the same order whatever the count, so gemvn equals gemv.
+        for t0 in (0..nt).step_by(4) {
+            let n = (nt - t0).min(4);
+            let spec = [&self.wspec(w.ty)[..], &[n as u32, r as u32, ks as u32]].concat();
+            let (xt, yt) = (x + (4 * t0 * x_stride) as u64, y + (4 * t0 * y_stride) as u64);
+            self.run("gemv_qf", &spec, [rows.div_ceil((8 / ks) * r), 1, 1],
+                &[&w.ptr, &xt, &yt, &(x_stride as u32), &(y_stride as u32), &(rows as u32), &(w.cols as u32), &w.scale])?;
+        }
+        Ok(())
+    }
     fn q8_mutex(&self, n_x: usize, cols: usize) -> &Mutex<(Buf, Option<[u64; 4]>)> {
         let need = n_x * (cols + cols / 8 + cols / 4);
         if n_x <= crate::cpu_worker::TMAX && need <= (1 << 20) { &self.4 } else { &self.3 }
@@ -1495,6 +1519,7 @@ impl Backend for Vk {
     }
     fn gemvq(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()> {
         ensure!((1..=crate::cpu_worker::TMAX).contains(&nt), "gemvn: {nt} inputs (1 to {})", crate::cpu_worker::TMAX);
+        if xq == 0 && self.float_gemv(w.ty, w.cols, nt) { return self.gemv_qf(w, x, x_stride, y, y_stride, nt); }
         let (nc, spec) = (gemv_cols(self.0.llama, w.ty, w.cols)?, [&self.wspec(w.ty)[..], &[nt as u32]].concat());
         if w.ty.float_x() {
             // Rows per workgroup as CUDA gemv_cfg: 8 for tall matrices, else 1 (hc_attn_up 10240 x 320).
@@ -1510,6 +1535,10 @@ impl Backend for Vk {
         self.run("gemv_q", &spec, [w.rows.div_ceil(8), 1, 1], &[&w.ptr, &xq, &y, &0u64, &0u64, &0u64, &(y_stride as u32), &(w.rows as u32), &0u32, &nc, &w.scale, &1.0f32])
     }
     fn gemvq2(&self, a: &GpuTensor, b: &GpuTensor, x: u64, x_stride: usize, xq: u64, ya: u64, yb: u64, nt: usize) -> anyhow::Result<()> {
+        if xq == 0 && self.float_gemv(a.ty, a.cols, nt) && self.float_gemv(b.ty, b.cols, nt) {
+            self.gemv_qf(a, x, x_stride, ya, a.rows, nt)?;
+            return self.gemv_qf(b, x, x_stride, yb, b.rows, nt);
+        }
         if a.ty != b.ty || a.cols != b.cols || a.ty.float_x() {
             self.gemvq(a, x, x_stride, xq, ya, a.rows, nt)?;
             return self.gemvq(b, x, x_stride, xq, yb, b.rows, nt);
@@ -1523,6 +1552,9 @@ impl Backend for Vk {
         };
         self.run("gemv_q", &spec, [(a.rows + b.rows).div_ceil(8), 1, 1],
             &[&a.ptr, &xq, &ya, &b.ptr, &yb, &0u64, &(a.rows as u32), &(a.rows as u32), &(b.rows as u32), &nc, &a.scale, &b.scale])
+    }
+    fn float_gemv(&self, ty: GgmlType, cols: usize, nt: usize) -> bool {
+        self.0.fgemv && matches!(ty, GgmlType::Q8_0 | GgmlType::Q5K | GgmlType::Q6K) && cols >= 1024 && cols % 256 == 0 && (1..=crate::cpu_worker::TMAX).contains(&nt)
     }
     fn supports_gemv_rows(&self) -> bool { true }
     fn gemv_rows(&self, w: &GpuTensor, x: u64, ids: u64, n_rows: usize, y: u64) -> anyhow::Result<()> {

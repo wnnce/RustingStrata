@@ -3526,7 +3526,7 @@ impl<'a> GpuModel<'a> {
         if out_gemm {
             g.gemm_dense(out_w, nt, p("h"), ne, self.logits.addr(), c.n_vocab, 0)
         } else {
-            g.gemvq(out_w, p(if dense.is_some() { "hr" } else { "h" }), ne, p("hq"), self.logits.addr(), c.n_vocab, nt)
+            g.gemvq(out_w, p(if dense.is_some() { "hr" } else { "h" }), ne, if g.float_gemv(out_w.ty, out_w.cols, nt) { 0 } else { p("hq") }, self.logits.addr(), c.n_vocab, nt)
         }
     }
 
@@ -4677,8 +4677,10 @@ impl<'a> GpuModel<'a> {
         };
         // Inputs from "h" are quantized once ("hq", after each norm) instead of once per GEMV block.
         let mv = |w: &GpuTensor, x: &str, xs: usize, y: &str, ys: usize|
-            if x == "h" { g.gemvq(w, p(hx), xs, p("hq"), p(y), ys, nt) } else { self.mv(w, p(x), xs, p(y), ys, nt) };
-        let mv2 = |a: &GpuTensor, b: &GpuTensor, ya: &str, yb: &str| g.gemvq2(a, b, p(hx), ne, p("hq"), p(ya), p(yb), nt);
+            if x == "h" { g.gemvq(w, p(hx), xs, if g.float_gemv(w.ty, w.cols, nt) { 0 } else { p("hq") }, p(y), ys, nt) } else { self.mv(w, p(x), xs, p(y), ys, nt) };
+        // gemvq2 reads x as is (xq 0) when the backend has an f32 GEMV for both matrices.
+        let mv2 = |a: &GpuTensor, b: &GpuTensor, ya: &str, yb: &str| g.gemvq2(a, b, p(hx), ne,
+            if g.float_gemv(a.ty, a.cols, nt) && g.float_gemv(b.ty, b.cols, nt) { 0 } else { p("hq") }, p(ya), p(yb), nt);
         // The SwiGLU for a down GEMV of type `ty` (float weights read g itself). Returns the xq for the GEMV.
         let sw = |ty: GgmlType, ga: &str, ua: &str, n: usize, rows: usize, q: &str| -> anyhow::Result<u64> {
             if ty.float_x() { g.swiglu(p(ga), p(ua), rows * n)?; return Ok(0); }
@@ -4772,7 +4774,7 @@ impl<'a> GpuModel<'a> {
                                 self.mv(beta, p("h"), ne, b_dst, nv, nt)?;
                                 return self.mv(alpha, p("h"), ne, g_dst, nv, nt);
                             }
-                            g.gemvq2(beta, alpha, p("h"), ne, p("hq"), b_dst, g_dst, nt)
+                            g.gemvq2(beta, alpha, p("h"), ne, if g.float_gemv(beta.ty, beta.cols, nt) && g.float_gemv(alpha.ty, alpha.cols, nt) { 0 } else { p("hq") }, b_dst, g_dst, nt)
                         })?;
                     }
                     if nn == 0 { g.l2_norm(y_dst, dk, 2 * nk, channels, nt * 2 * nk, eps)?; }

@@ -1,0 +1,139 @@
+#version 460
+// Decode GEMV with f32 inputs for devices without hardware int8 dot products (RDNA1 and the like):
+// y[t * ys + row] = sc * W[row] . x[t] for t < NT (1 .. 4), W in Q8_0, Q5_K or Q6_K.
+// gemv_q quantizes x to int8 and repacks every 8 weights into int8 words for dotPacked4x8EXT, which the driver then
+// emulates byte by byte; here an invocation decodes a whole 32-value unit (one Q8_0 block, a Q5_K sub-block, two Q6_K
+// sub-blocks of 16) with word-wide masks and v_cvt_f32_ubyte, decodes its scales once, and multiplies the floats
+// with f32 x. Offsets (Q8_0's bias trick, Q5_K's min, Q6_K's -32) go through sum(x) of the unit, shared by the rows.
+// Layout: subgroup = R rows times a slice of K (KS subgroups split K when there are few rows); lane l takes units
+// l, l + 32, ... of its slice, holds their x for the NT tokens in registers and reuses it for its R rows.
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+#include "common.glsl"
+layout(constant_id = 1) const uint T = 8;       // ggml type: 8 Q8_0, 13 Q5_K, 14 Q6_K
+layout(constant_id = 2) const uint SBB = 34;    // bytes per 256 values (unused: derived from T)
+layout(constant_id = 5) const uint NT = 1;      // tokens
+layout(constant_id = 6) const uint R = 1;       // rows per subgroup
+layout(constant_id = 7) const uint KS = 1;      // subgroups splitting K (1, 2, 4 or 8)
+layout(push_constant) uniform P { U8 w; F32 x; F32 y; uint xs; uint ys; uint rows; uint cols; float sc; } p;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer W32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer FV4 { vec4 v[]; };
+shared float red[8][R][NT];
+
+const uint UB = T == 8 ? 34u : T == 13 ? 22u : 26u;    // not used for addressing (super-blocks are), for reference
+uint rowbytes() { return T == 8 ? p.cols / 32u * 34u : T == 13 ? p.cols / 256u * 176u : p.cols / 256u * 210u; }
+
+// The 32 bytes at byte offset o (2-aligned): 8 words.
+void ld32(uint64_t base, uint o, out uint q[8]) {
+    uint a = o & ~3u, s = o & 3u;
+    W32 b = W32(base + a);
+    if (s == 0u) { [[unroll]] for (uint i = 0; i < 8; i++) q[i] = b.v[i]; }
+    else {
+        uint w[9];
+        [[unroll]] for (uint i = 0; i < 9; i++) w[i] = b.v[i];
+        [[unroll]] for (uint i = 0; i < 8; i++) q[i] = (w[i] >> 16) | (w[i + 1] << 16);
+    }
+}
+float ldh(uint64_t base, uint o) {  // f16 at 2-aligned byte offset o
+    uint w = W32(base + (o & ~3u)).v[0];
+    return unpackHalf2x16((o & 2u) != 0u ? w >> 16 : w).x;
+}
+vec4 ub4(uint w) { return vec4(float(w & 255u), float((w >> 8) & 255u), float((w >> 16) & 255u), float(w >> 24)); }
+
+// Unit u of a row (32 values): q as unsigned byte values (4 per word), the value of element i is
+// a[i / 16] * q[i] + b[i / 16].
+void unit(uint64_t wb, uint rb, uint u, out uint q[8], out vec2 a, out vec2 b) {
+    if (T == 8) {  // Q8_0: block u; int8 v = (v ^ 0x80) - 128
+        uint o = rb + u * 34u;
+        float d = ldh(wb, o);
+        ld32(wb, o + 2u, q);
+        [[unroll]] for (uint i = 0; i < 8; i++) q[i] ^= 0x80808080u;
+        a = vec2(d); b = vec2(-128.0 * d);
+    } else if (T == 13) {  // Q5_K: super-block u / 8, sub-block j = u % 8
+        uint sb = u >> 3, j = u & 7u, o = rb + sb * 176u;
+        W32 s = W32(wb + o);
+        vec2 dm = unpackHalf2x16(s.v[0]);
+        uint s0 = s.v[1], s1 = s.v[2], s2 = s.v[3];   // scales[0..11]
+        uint scv, mnv;
+        if (j < 4u) { scv = (s0 >> (8u * j)) & 63u; mnv = (s1 >> (8u * j)) & 63u; }
+        else {
+            uint k = j - 4u, hi_s = (s2 >> (8u * k)) & 255u;
+            scv = (hi_s & 15u) | (((s0 >> (8u * k + 6u)) & 3u) << 4);
+            mnv = (hi_s >> 4) | (((s1 >> (8u * k + 6u)) & 3u) << 4);
+        }
+        uint qh[8], ql[8];
+        [[unroll]] for (uint i = 0; i < 8; i++) qh[i] = s.v[4u + i];
+        [[unroll]] for (uint i = 0; i < 8; i++) ql[i] = s.v[12u + 8u * (j >> 1) + i];
+        uint sh = 4u * (j & 1u);
+        [[unroll]] for (uint i = 0; i < 8; i++) q[i] = ((ql[i] >> sh) & 0x0F0F0F0Fu) | (((qh[i] >> j) & 0x01010101u) << 4);
+        a = vec2(dm.x * float(scv)); b = vec2(-dm.y * float(mnv));
+    } else {  // Q6_K: super-block u / 8, unit uu = u % 8: half h, quarter qq
+        uint sb = u >> 3, uu = u & 7u, h = uu >> 2, qq = uu & 3u, o = rb + sb * 210u;
+        uint ql[8], qh[8];
+        ld32(wb, o + 64u * h + 32u * (qq & 1u), ql);
+        ld32(wb, o + 128u + 32u * h, qh);
+        uint scw = W32(wb + ((o + 192u + 8u * h + 2u * qq) & ~3u)).v[0];
+        uint ss = 8u * ((o + 192u + 8u * h + 2u * qq) & 3u);   // byte position of the unit's two scales
+        int sc0 = int(scw << (24u - ss)) >> 24, sc1 = int(scw << (16u - ss)) >> 24;
+        float d = ldh(wb, o + 208u);
+        uint sl = 4u * (qq >> 1), shh = 2u * qq;
+        [[unroll]] for (uint i = 0; i < 8; i++) q[i] = ((ql[i] >> sl) & 0x0F0F0F0Fu) | (((qh[i] >> shh) & 0x03030303u) << 4);
+        a = vec2(d * float(sc0), d * float(sc1)); b = vec2(-32.0 * d * float(sc0), -32.0 * d * float(sc1));
+    }
+}
+
+void main() {
+    uint lane = LANE, wv = WARP;
+    uint rg = wv / KS, ks = wv % KS;                       // row group of this subgroup, K slice
+    uint row0 = (gl_WorkGroupID.x * (8u / KS) + rg) * R;
+    uint nu = p.cols / 32u;                                 // units per row
+    uint per = (nu + KS - 1u) / KS, u0 = ks * per, u1 = min(nu, u0 + per);
+    uint rb0 = rowbytes();
+    uint64_t wb = uint64_t(p.w);
+    float acc[R][NT];
+    [[unroll]] for (uint r = 0; r < R; r++) [[unroll]] for (uint t = 0; t < NT; t++) acc[r][t] = 0.0;
+    for (uint u = u0 + lane; u < u1; u += 32u) {
+        // x of this unit for every token, and its two half sums
+        vec4 xv[NT][8];
+        vec2 sx[NT];
+        [[unroll]] for (uint t = 0; t < NT; t++) {
+            FV4 xb = FV4(uint64_t(p.x) + 4ul * (t * p.xs + u * 32u));
+            [[unroll]] for (uint i = 0; i < 8; i++) xv[t][i] = xb.v[i];
+            vec4 s0 = xv[t][0] + xv[t][1] + xv[t][2] + xv[t][3], s1 = xv[t][4] + xv[t][5] + xv[t][6] + xv[t][7];
+            sx[t] = vec2(s0.x + s0.y + s0.z + s0.w, s1.x + s1.y + s1.z + s1.w);
+        }
+        [[unroll]] for (uint r = 0; r < R; r++) {
+            uint row = row0 + r;
+            if (row >= p.rows) break;
+            uint q[8]; vec2 a, b;
+            unit(wb, row * rb0, u, q, a, b);
+            vec4 f[8];
+            [[unroll]] for (uint i = 0; i < 8; i++) f[i] = ub4(q[i]);
+            [[unroll]] for (uint t = 0; t < NT; t++) {
+                vec4 d0 = f[0] * xv[t][0] + f[1] * xv[t][1] + f[2] * xv[t][2] + f[3] * xv[t][3];
+                vec4 d1 = f[4] * xv[t][4] + f[5] * xv[t][5] + f[6] * xv[t][6] + f[7] * xv[t][7];
+                float h0 = d0.x + d0.y + d0.z + d0.w, h1 = d1.x + d1.y + d1.z + d1.w;
+                acc[r][t] += a.x * h0 + a.y * h1 + b.x * sx[t].x + b.y * sx[t].y;
+            }
+        }
+    }
+    // subgroup sums, then the K slices through shared memory
+    [[unroll]] for (uint r = 0; r < R; r++) [[unroll]] for (uint t = 0; t < NT; t++) {
+        float v = subgroupAdd(acc[r][t]);
+        if (KS == 1u) { if (lane == 0u && row0 + r < p.rows) p.y.v[t * p.ys + row0 + r] = v * p.sc; }
+        else if (lane == 0u) red[wv][r][t] = v;
+    }
+    if (KS > 1u) {
+        barrier();
+        if (ks == 0u && lane == 0u) {
+            [[unroll]] for (uint r = 0; r < R; r++) {
+                if (row0 + r >= p.rows) break;
+                [[unroll]] for (uint t = 0; t < NT; t++) {
+                    float v = 0.0;
+                    for (uint k = 0; k < KS; k++) v += red[rg * KS + k][r][t];
+                    p.y.v[t * p.ys + row0 + r] = v * p.sc;
+                }
+            }
+        }
+    }
+}
