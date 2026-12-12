@@ -1100,8 +1100,11 @@ impl<'a> GpuModel<'a> {
         let k = k.min(gpu.verify_rows() - 1);
         // The draft head goes with the last layers (a split model's last part): it reads their hidden rows.
         let mtp = k > 0 && c.n_nextn > 0 && range.end == c.n_layer;
+        // STRATA_SNAP_MIN=N: at least N delta-state snapshots (with a draft head), so context-lookup bursts
+        // (`--spec-type`) can verify up to N tokens a step while the head drafts its own k.
+        let snap_min = std::env::var("STRATA_SNAP_MIN").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
         let nsnap = if k > 0 {
-            k.min(SNAP_MAX)
+            k.max(snap_min).min(SNAP_MAX).min(gpu.verify_rows() - 1)
         } else if std::env::var_os("STRATA_SPEC_SNAP").is_some() {
             SNAP_MAX.min(gpu.verify_rows() - 1)
         } else {
