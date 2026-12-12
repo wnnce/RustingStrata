@@ -913,6 +913,11 @@ pub struct Stats {
     pub prompt_tokens: u64,
     pub cached_tokens: u64,
     pub completion_tokens: u64,
+    /// Prefill and decode milliseconds of the answered requests (for `/metrics`: tokens over time).
+    #[serde(skip)]
+    pub prefill_ms: f64,
+    #[serde(skip)]
+    pub decode_ms: f64,
     /// The latest requests, oldest first (at most 40).
     pub recent: std::collections::VecDeque<Last>,
 }
@@ -1096,7 +1101,8 @@ impl Default for Stats {
             vram: None, ram_cap: None, experts: None, drafts: None, draft_kind: None, busy: 0, live_tokens: 0,
             state: "idle", live_prompt: 0, live_prompt_read: 0, live_prefill_tok_s: 0.0,
             prefill_base: 0, prefill_started: None,
-            requests: 0, prompt_tokens: 0, cached_tokens: 0, completion_tokens: 0, recent: Default::default(),
+            requests: 0, prompt_tokens: 0, cached_tokens: 0, completion_tokens: 0, prefill_ms: 0.0, decode_ms: 0.0,
+            recent: Default::default(),
         }
     }
 }
@@ -1151,6 +1157,8 @@ impl Stats {
         self.prompt_tokens += l.prompt_tokens as u64;
         self.cached_tokens += l.cached_tokens as u64;
         self.completion_tokens += l.completion_tokens as u64;
+        self.prefill_ms += l.prefill_ms;
+        self.decode_ms += l.decode_ms;
         if self.recent.len() == 40 { self.recent.pop_front(); }
         self.recent.push_back(l);
     }
@@ -1190,6 +1198,17 @@ impl Stats {
             m("expert_hits_total", "counter", "Routed experts found on the GPU since the model loaded.", h);
             m("expert_misses_total", "counter", "Routed experts computed on the CPU since the model loaded.", x);
         }
+        if let Some((p, a)) = self.drafts {
+            m("draft_tokens_total", "counter", "Speculative draft tokens proposed since the model loaded.", p);
+            m("draft_accepted_total", "counter", "Speculative draft tokens accepted since the model loaded.", a);
+        }
+        let mut f = |name: &str, kind: &str, help: &str, v: f64| {
+            s += &format!("# HELP strata_{name} {help}\n# TYPE strata_{name} {kind}\nstrata_{name} {v}\n");
+        };
+        f("prefill_seconds_total", "counter", "Prefill time of answered requests (prompt tokens minus cached over it: prefill speed).", self.prefill_ms / 1e3);
+        f("decode_seconds_total", "counter", "Decode time of answered requests (completion tokens over it: decode speed).", self.decode_ms / 1e3);
+        f("live_prefill_tokens_per_second", "gauge", "Mean prefill speed of the prompt being read now (0 when none is).", self.live_prefill_tok_s);
+        s += &gpu_sysfs();
         s
     }
 
@@ -1198,8 +1217,87 @@ impl Stats {
         let recent = std::mem::take(&mut self.recent);
         *self = Stats { loading: model.is_some(), state: if model.is_some() { "loading" } else { "idle" }, model,
             requests: self.requests, prompt_tokens: self.prompt_tokens, cached_tokens: self.cached_tokens,
-            completion_tokens: self.completion_tokens, recent, ..Default::default() };
+            completion_tokens: self.completion_tokens, prefill_ms: self.prefill_ms, decode_ms: self.decode_ms, recent, ..Default::default() };
     }
+}
+
+/// The first amdgpu device's load, clocks, temperature, power and VRAM from sysfs, in Prometheus text format (empty
+/// without one, or off Linux). Each file is read when asked: a few small reads per scrape or push.
+pub fn gpu_sysfs() -> String {
+    static DEV: std::sync::OnceLock<Option<(PathBuf, Option<PathBuf>)>> = std::sync::OnceLock::new();
+    let Some((dev, hw)) = DEV.get_or_init(|| {
+        let mut cards: Vec<PathBuf> = std::fs::read_dir("/sys/class/drm").ok()?.flatten().map(|e| e.path().join("device"))
+            .filter(|d| d.join("gpu_busy_percent").exists()).collect();
+        cards.sort();
+        let dev = cards.into_iter().next()?;
+        let hw = std::fs::read_dir(dev.join("hwmon")).ok().and_then(|mut r| r.next()).and_then(|e| e.ok()).map(|e| e.path());
+        Some((dev, hw))
+    }) else { return String::new() };
+    let num = |p: PathBuf| std::fs::read_to_string(p).ok().and_then(|s| s.trim().parse::<f64>().ok());
+    let mut s = String::new();
+    let mut g = |name: &str, help: &str, v: Option<f64>| if let Some(v) = v {
+        s += &format!("# HELP strata_gpu_{name} {help}\n# TYPE strata_gpu_{name} gauge\nstrata_gpu_{name} {v}\n");
+    };
+    g("busy_percent", "GPU load (amdgpu gpu_busy_percent).", num(dev.join("gpu_busy_percent")));
+    g("mem_busy_percent", "VRAM controller load (amdgpu mem_busy_percent).", num(dev.join("mem_busy_percent")));
+    g("vram_used_bytes", "VRAM in use on the device (all processes).", num(dev.join("mem_info_vram_used")));
+    g("gtt_used_bytes", "GTT (host memory mapped for the GPU) in use.", num(dev.join("mem_info_gtt_used")));
+    if let Some(hw) = hw {
+        g("temperature_celsius", "Edge temperature.", num(hw.join("temp1_input")).map(|v| v / 1e3));
+        g("junction_temperature_celsius", "Junction (hotspot) temperature.", num(hw.join("temp2_input")).map(|v| v / 1e3));
+        g("power_watts", "Average package power.", num(hw.join("power1_average")).or_else(|| num(hw.join("power1_input"))).map(|v| v / 1e6));
+        g("sclk_hertz", "Shader clock.", num(hw.join("freq1_input")));
+        g("mclk_hertz", "Memory clock.", num(hw.join("freq2_input")));
+        g("fan_rpm", "Fan speed.", num(hw.join("fan1_input")));
+    }
+    s
+}
+
+/// STRATA_METRICS_PUSH_URL: push the `/metrics` text to a Prometheus Pushgateway every STRATA_METRICS_PUSH_INTERVAL
+/// seconds (15), for a monitoring service that cannot scrape this machine. A URL without `/metrics/job/` gets
+/// `/metrics/job/<STRATA_METRICS_PUSH_JOB or rustingstrata>/instance/<host name>`. Authorization: the whole header
+/// value from STRATA_METRICS_PUSH_AUTH_FILE (e.g. `Bearer ...` or `Basic ...`), else `Bearer <token>` from
+/// STRATA_METRICS_PUSH_TOKEN_FILE or STRATA_METRICS_PUSH_TOKEN. Each push adds strata_push_timestamp_seconds, so a
+/// dashboard can tell a stopped server from an idle one. Failures are logged on change and never stop the server.
+pub fn start_metrics_push(metrics: impl Fn() -> String + Send + 'static) {
+    let Ok(base) = std::env::var("STRATA_METRICS_PUSH_URL") else { return };
+    let base = base.trim().trim_end_matches('/').to_string();
+    if base.is_empty() { return; }
+    let every = std::env::var("STRATA_METRICS_PUSH_INTERVAL").ok().and_then(|v| v.parse::<f64>().ok()).filter(|v| *v >= 1.0).unwrap_or(15.0);
+    let url = if base.contains("/metrics/job/") { base } else {
+        let host = std::fs::read_to_string("/etc/hostname").map(|h| h.trim().to_string()).ok().filter(|h| !h.is_empty())
+            .or_else(|| std::env::var("HOSTNAME").ok()).unwrap_or_else(|| "localhost".into());
+        let job = std::env::var("STRATA_METRICS_PUSH_JOB").unwrap_or_else(|_| "rustingstrata".into());
+        let seg = |v: &str| v.chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '_' }).collect::<String>();
+        format!("{base}/metrics/job/{}/instance/{}", seg(&job), seg(&host))
+    };
+    let read = |var: &str| std::env::var(var).ok().and_then(|p| std::fs::read_to_string(p).ok()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let auth = read("STRATA_METRICS_PUSH_AUTH_FILE")
+        .or_else(|| read("STRATA_METRICS_PUSH_TOKEN_FILE").or_else(|| std::env::var("STRATA_METRICS_PUSH_TOKEN").ok().filter(|t| !t.is_empty())).map(|t| format!("Bearer {t}")));
+    // The URL without its query, so a token there does not reach the log.
+    let shown = url.split('?').next().unwrap_or("").to_string();
+    crate::say!("metrics: pushing to {shown} every {every} s{}", if auth.is_some() { ", with authorization" } else { "" });
+    std::thread::Builder::new().name("strata-metrics-push".into()).spawn(move || {
+        let t = Some(std::time::Duration::from_secs(10));
+        let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(t).http_status_as_error(false).build().into();
+        let mut last: Option<String> = None;
+        loop {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+            let body = format!("{}# HELP strata_push_timestamp_seconds Unix time of this push.\n# TYPE strata_push_timestamp_seconds gauge\nstrata_push_timestamp_seconds {now:.0}\n", metrics());
+            let mut r = agent.post(&url).header("Content-Type", "text/plain; version=0.0.4");
+            if let Some(a) = &auth { r = r.header("Authorization", a); }
+            let res = match r.send(body.as_bytes()) {
+                Ok(resp) if resp.status().is_success() => "ok".to_string(),
+                Ok(mut resp) => format!("HTTP {}: {}", resp.status(), resp.body_mut().read_to_string().unwrap_or_default().chars().take(200).collect::<String>()),
+                Err(e) => format!("{e}"),
+            };
+            if last.as_deref() != Some(res.as_str()) {
+                if res == "ok" { crate::say!("metrics: push ok") } else { crate::say!("metrics: push failed: {res}") }
+                last = Some(res);
+            }
+            std::thread::sleep(std::time::Duration::from_secs_f64(every));
+        }
+    }).ok();
 }
 
 /// This machine's memory and CPU use and this process's resident memory, as JSON for the chat page. CPU use is
