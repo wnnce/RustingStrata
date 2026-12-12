@@ -2084,13 +2084,16 @@ mod tests {
             assert!(max_err < 1e-2, "sensenova_loop CPU vs GPU decode max_err = {max_err} (cpu={cpu_logits:?}, gpu={gpu_logits:?})");
 
             if let Ok(bk2) = crate::backend::open(None, 0) {
+                // The chunked prefill runs GEMMs: on SIMT cores (Vulkan without cooperative matrices) gemm_h rounds
+                // x and the weights to f16, ~2e-2 on these logits.
+                let tol = if bk2.simt_gemm() { 5e-2 } else { 1e-2 };
                 let mut gm_pf = crate::gpu_model::GpuModel::load(&m, bk2, 64, 64, 0, 0).unwrap();
                 gm_pf.short = 2;
                 let pf_logits = gm_pf.prefill(&[1u32, 3, 2, 4]).unwrap();
                 let max_err_pf = cpu_logits.iter().zip(&pf_logits).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
                 let max_err_gpu = gpu_logits.iter().zip(&pf_logits).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
                 crate::say!("sensenova_loop prefill vs cpu max_err = {max_err_pf}, prefill vs gpu_decode max_err = {max_err_gpu}");
-                assert!(max_err_pf < 1e-2, "sensenova_loop CPU vs GPU chunked prefill max_err = {max_err_pf} (cpu={cpu_logits:?}, pf={pf_logits:?})");
+                assert!(max_err_pf < tol, "sensenova_loop CPU vs GPU chunked prefill max_err = {max_err_pf} (cpu={cpu_logits:?}, pf={pf_logits:?})");
             }
         }
         std::fs::remove_dir_all(&dir).ok();
