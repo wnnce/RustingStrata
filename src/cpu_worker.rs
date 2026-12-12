@@ -33,6 +33,39 @@ static TAIL_SKIP: AtomicUsize = AtomicUsize::new(0);
 static TAIL_PICKS: AtomicU64 = AtomicU64::new(0);
 static TAIL_DROPPED: AtomicU64 = AtomicU64::new(0);
 
+/// STRATA_CPU_TRACE=1: per-request timing of the worker, printed when it stops: request seen -> done (busy) and done
+/// -> the next layer's request of the same token (the GPU's time between them), by missed-expert count.
+#[derive(Default)]
+struct Trace { on: bool, n: u64, busy: f64, gap: f64, gaps: u64, last: Option<(u32, Instant)>, by_miss: [(u64, f64, f64); 9],
+    /// STRATA_VK_CLOCK with instrumented moe_route / moe_down_combine: device-clock words 24..30 of each mailbox.
+    clk: bool, prev: Option<(usize, u32, f64, Instant, u64)>, cal: (f64, f64), w: (u64, f64, f64, f64), after: (u64, f64) }
+impl Trace {
+    fn add(&mut self, seq: u32, seen: Instant, end: Instant, miss: usize) {
+        let b = (end - seen).as_secs_f64() * 1e6;
+        self.n += 1; self.busy += b;
+        let e = &mut self.by_miss[miss.min(8)];
+        e.0 += 1; e.1 += b;
+        if let Some((s, t)) = self.last { if s == seq { let g = (seen - t).as_secs_f64() * 1e6; self.gap += g; self.gaps += 1; e.2 += g; } }
+        self.last = Some((seq, end));
+    }
+}
+impl Drop for Trace {
+    fn drop(&mut self) {
+        if !self.on || self.n == 0 { return; }
+        eprintln!("cpu trace: {} requests, busy {:.1} us avg, gap before a request {:.1} us avg ({} gaps)", self.n, self.busy / self.n as f64, self.gap / self.gaps.max(1) as f64, self.gaps);
+        if self.clk && self.cal.1 > 0.0 {
+            let tpu = self.cal.0 / self.cal.1;  // device ticks per us
+            let (n, rt, busy, wait) = self.w;
+            eprintln!("cpu trace clock: {tpu:.2} ticks/us; layers that waited: {n}, request -> done seen {:.1} us, CPU busy {:.1} us, so handshake {:.1} us; combine spun {:.1} us",
+                rt / n.max(1) as f64 / tpu, busy / n.max(1) as f64, (rt / tpu - busy) / n.max(1) as f64, wait / n.max(1) as f64 / tpu);
+            eprintln!("cpu trace clock: done seen -> next request (GPU) {:.1} us over {} layers", self.after.1 / self.after.0.max(1) as f64 / tpu, self.after.0);
+        }
+        for (m, &(c, b, g)) in self.by_miss.iter().enumerate() {
+            if c > 0 { eprintln!("cpu trace:   {m}{} missed: {c:6} requests ({:4.1}%), busy {:6.1} us, gap before {:6.1} us", if m == 8 { "+" } else { " " }, 100.0 * c as f64 / self.n as f64, b / c as f64, g / c as f64); }
+        }
+    }
+}
+
 pub fn set_tail_skip(rank: usize) { TAIL_SKIP.store(rank, Ordering::Relaxed); }
 
 /// Which picks of a request run. `v` is a mailbox's ids, weight bits and slots, `kt` words each, for tokens of `k`
@@ -153,6 +186,7 @@ impl CpuWorker {
             let w = |i: usize| host as *mut u32 as usize + 4 * i;
             // Every forward raises the first MoE layer first: a newer seq there means the GPU started the next token.
             let first = moe_layers.first().map_or(0, |&il| il * lay.stride);
+            let mut tr = Trace { on: std::env::var_os("STRATA_CPU_TRACE").is_some(), clk: std::env::var_os("STRATA_VK_CLOCK").is_some(), ..Default::default() };
             while let Ok(seq) = rx.recv() {
                 for &il in &moe_layers {
                     let b = il * lay.stride;
@@ -167,6 +201,7 @@ impl CpuWorker {
                     };
                     let Some(r) = wait_req_hot(seq, req, skip, &st) else { return };
                     if r != seq { continue; }
+                    let t_seen = Instant::now();
                     // mfence: loads of write-combining memory (the Vulkan BAR mailbox) are weakly ordered, so an
                     // acquire fence (no instruction on x86) would not keep them after the REQ load.
                     fence(Ordering::SeqCst);
@@ -180,6 +215,7 @@ impl CpuWorker {
                     unsafe { read_wc(at(IDS), &mut route_words) };
                     let v = &route_words;
                     let keep = tail_select(v, kt, k);
+                    let nmiss = if tr.on { (0..kt).filter(|&j| v[2 * kt + j] as i32 == -1 && keep[j]).count() } else { 0 };
                     // Slot -1: the CPU's (-2: the GPU reads it from host memory, the host share; >= 0: in VRAM).
                     if let Some(pre) = &pre {
                         let mut missed: Vec<_> = (0..kt).filter(|&j| v[2 * kt + j] as i32 == -1 && keep[j]).map(|j| v[j] as usize).collect();
@@ -243,6 +279,22 @@ impl CpuWorker {
                     unsafe { at(DONE).write_volatile(seq) };
                     fence(Ordering::SeqCst);
                     bn.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    if tr.on { tr.add(seq as u32, t_seen, Instant::now(), nmiss) }
+                    if tr.clk {
+                        let rd2 = |base: usize, o: usize| unsafe { ((w(base + o) as *mut u32).read_volatile() as u64) | (((w(base + o + 1) as *mut u32).read_volatile() as u64) << 32) };
+                        let treq = rd2(b, 24);
+                        let busy = (Instant::now() - t_seen).as_secs_f64() * 1e6;
+                        if let Some((pb, ps, pbusy, pseen, ptreq)) = tr.prev.take() { if ps == seq as u32 && treq > ptreq {
+                            tr.cal.0 += (treq - ptreq) as f64; tr.cal.1 += (t_seen - pseen).as_secs_f64() * 1e6;
+                            let (tseen, tcs) = (rd2(pb, 26), rd2(pb, 28));
+                            let waited = unsafe { (w(pb + 30) as *mut u32).read_volatile() } == seq as u32;
+                            if waited && tseen > ptreq && tseen >= tcs {
+                                tr.w.0 += 1; tr.w.1 += (tseen - ptreq) as f64; tr.w.2 += pbusy; tr.w.3 += (tseen - tcs) as f64;
+                                if treq > tseen { tr.after.0 += 1; tr.after.1 += (treq - tseen) as f64; }
+                            }
+                        } }
+                        tr.prev = Some((b, seq as u32, busy, t_seen, treq));
+                    }
 
                 }
             }

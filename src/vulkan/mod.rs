@@ -538,6 +538,12 @@ impl Vk {
         if stats { f = f.push_next(&mut fstats) }
         if amd_coherent { f = f.push_next(&mut fdc) }
         if cond { f = f.push_next(&mut fcr) }
+        // STRATA_VK_CLOCK=1: the device clock for instrumented shaders (timing traces, STRATA_VK_SPV_DIR).
+        let mut fclk = vk::PhysicalDeviceShaderClockFeaturesKHR::default().shader_device_clock(true);
+        if std::env::var_os("STRATA_VK_CLOCK").is_some() && has(ash::khr::shader_clock::NAME) {
+            exts.push(ash::khr::shader_clock::NAME.as_ptr());
+            f = f.push_next(&mut fclk);
+        }
         let prio = [1.0];
         let tf = unsafe { instance.get_physical_device_queue_family_properties(pd) }.iter()
             .position(|q| q.queue_flags.contains(vk::QueueFlags::TRANSFER) && !q.queue_flags.intersects(vk::QueueFlags::COMPUTE | vk::QueueFlags::GRAPHICS))
