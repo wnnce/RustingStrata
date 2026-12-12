@@ -1458,8 +1458,11 @@ impl<'a> GpuModel<'a> {
             4 * qsa_rows * (c.idx_top_k + QSA_POOL + 1) + 4 * qsa_rows * (ctx / QSA_POOL + 1).div_ceil(32)
         } else { 0 };
         let att_reserve = 2 * ctx * c.n_head_kv * c.head_dim * 2 + (768 << 20) + qsa_reserve + (384 << 20) + (384 << 20);
+        // STRATA_ATT_RESERVE_MB: the VRAM --chunk dynamic keeps outside its arena for attention, instead of the estimate
+        // above (sized for prefill attention that stages a layer's K/V and slices its scores).
+        let att_reserve = std::env::var("STRATA_ATT_RESERVE_MB").ok().and_then(|v| v.parse::<usize>().ok()).map_or(att_reserve, |mb| mb << 20);
         let pf_extras = prefill::Scratch::extra_bytes(m, auto_cap.min(ctx));
-        let held = vram_margin.max(1536 << 20).max(att_reserve);
+        let held = if std::env::var_os("STRATA_ATT_RESERVE_MB").is_some() { vram_margin.max(att_reserve) } else { vram_margin.max(1536 << 20).max(att_reserve) };
         let draft_reserve = m.draft_model.as_deref().map_or(0, |dm| {
             let d = &dm.cfg;
             let nattn = d.layers.iter().filter(|&&k| k == LayerKind::Attn).count();
