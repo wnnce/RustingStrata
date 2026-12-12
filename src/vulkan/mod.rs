@@ -1187,6 +1187,13 @@ impl Vk {
                 let (k2, k2e) = if *GEMMH { ("gemm_h", "gemm_h_e") } else { ("gemm_f2", "gemm_f2_e") };
                 let g2 = [rows.div_ceil(128), grid[1], 1];
                 let wgs = g2[0] * g2[1];
+                // Dense positions per workgroup: gemm_h takes 64 (BM 64, 96 VGPRs, 10 subgroups a SIMD; BM 128 needs
+                // 144 and fits 7, and ran its dense GEMMs slower than gemm_f2: RX 5700, pp16384 dense GEMMs 13.6 s at
+                // BM 128, 10.0 s at 64, gemm_f2 12.0 s). Each output sums the same products in the same order either
+                // way; STRATA_VK_GEMM_D64=0 keeps 128. The split-K choice below still counts 128-position workgroups.
+                static D64: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("STRATA_VK_GEMM_D64").map_or(true, |v| v != "0"));
+                let bm = if *GEMMH && *D64 { 64u32 } else { 128 };
+                let gd = [g2[0], nd.div_ceil(bm as usize), 1];
                 // Few workgroups and a long K (Qwen4's hyper-connection inject: 260 rows, 8192 columns): split K into
                 // the split-K scratch, then gemm_red sums the slices.
                 if tiles == 0 && xrow == 0 && wgs < 160 && nk >= 32 && !self.0.st().batch {
@@ -1195,7 +1202,7 @@ impl Vk {
                     if ks > 1 {
                         let scr = self.5.get_or_init(|| self.alloc(SPLIT_SCR).expect("split-K scratch")).addr();
                         let args: [&dyn Arg; 12] = [&tiles, &wd, &x, &xrow, &scr, &(nd as u32), &(x_stride as u32), &(rows as u32), tail[0], tail[1], &0i32, tail[3]];
-                        self.run(k2, &[&spec[..], &[128u32]].concat(), [g2[0], g2[1], ks], &args)?;
+                        self.run(k2, &[&spec[..], &[bm]].concat(), [gd[0], gd[1], ks], &args)?;
                         return self.run("gemm_red", &[], [(rows * nd).div_ceil(256), 1, 1],
                             &[&scr, &y, &(rows as u32), &(nd as u32), &(y_stride as u32), &(ks as u32), &act]);
                     }
@@ -1206,7 +1213,7 @@ impl Vk {
                     let spec64 = [&spec[..], &[64u32]].concat();
                     return self.run(k2e, &spec64, [g2[0], 2 * g2[1], 1], &args);
                 }
-                return self.run(k2, &[&spec[..], &[128u32]].concat(), g2, &args);
+                return self.run(k2, &[&spec[..], &[bm]].concat(), gd, &args);
             }
             // gemm_f_dp with few workgroups and a long K (Qwen4's hyper-connection inject: 260 rows, 8192 columns):
             // split K over ks workgroups into the split-K scratch, then gemm_red sums the slices (as gemmi_s).

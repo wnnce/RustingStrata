@@ -624,23 +624,25 @@ fn gemm_expert_throughput() {
             let ne = g.tensors[name].dims[2] as usize;
             let (rows, eb) = (t.rows / ne, t.data.len() / ne);
             let dt = gpu.upload(&t).unwrap();
-            for c in [8usize, 21, 32, 64] {
+            for c in [8usize, 21, 32, 64, 128, 256] {
                 let m = ne * c;
-                let tiles: Vec<u64> = (0..ne).flat_map(|e| [dt.ptr + (e * eb) as u64, (c * e) as u64 | (c as u64) << 32]).collect();
+                // tiles of up to 128 positions, as the prefill makes them
+                let tiles: Vec<u64> = (0..ne).flat_map(|e| (0..c).step_by(128).flat_map(move |o| [dt.ptr + (e * eb) as u64, (c * e + o) as u64 | ((c - o).min(128) as u64) << 32])).collect();
+                let n_tiles = tiles.len() / 2;
                 // Gate/up read the rows of a 512-token chunk through `xrow`, as `swiglu_chunk` does; down its own rows.
                 let gate = name.contains("gate");
                 let n_x = if gate { 512 } else { m };
                 let xrow: Vec<i32> = (0..m).map(|i| (i * 7919 % n_x) as i32).collect();
                 let (dtl, dx, dr) = (up(gpu, &tiles), up(gpu, &xs(n_x * t.cols)), up(gpu, &xrow));
                 let dy = gpu.zeros::<f32>(m * rows).unwrap();
-                let run = || gpu.gemm(t.ty, rows, t.cols, dtl.addr(), ne, dx.addr(), t.cols, n_x, if gate { dr.addr() } else { 0 }, dy.addr(), rows, SAME_X * gate as i32).unwrap();
+                let run = || gpu.gemm(t.ty, rows, t.cols, dtl.addr(), n_tiles, dx.addr(), t.cols, n_x, if gate { dr.addr() } else { 0 }, dy.addr(), rows, SAME_X * gate as i32).unwrap();
                 for _ in 0..30 { run(); }
                 gpu.sync().unwrap();
                 let t0 = std::time::Instant::now();
                 for _ in 0..20 { run(); }
                 gpu.sync().unwrap();
                 let s = t0.elapsed().as_secs_f64() / 20.0;
-                eprintln!("{:8} {name:28} {ne:3} x {rows:5}x{:5}, {c:2} per expert: {:8.3} ms {:6.1} GB/s {:5.2} TFLOP/s", t.ty.name(), t.cols, s * 1e3,
+                eprintln!("{:8} {name:28} {ne:3} x {rows:5}x{:5}, {c:3} per expert: {:8.3} ms {:6.1} GB/s {:5.2} TFLOP/s", t.ty.name(), t.cols, s * 1e3,
                     t.data.len() as f64 / s / 1e9, 2.0 * (m * rows * t.cols) as f64 / s / 1e12);
             }
         }
