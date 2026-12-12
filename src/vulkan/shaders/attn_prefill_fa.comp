@@ -43,13 +43,19 @@ bool keep(bool live, uint key, uint pq, uint qrow) {
     return true;
 }
 
+// Four consecutive cache values of `key` as f16 (the values ldkv gives, bit for bit): one word and one scale load
+// through ldkv4 for the quantized caches, two words for f16.
 f16vec4 ld4(bool v_cache, uint key, uint c4) {
     if (key == INV || key > last_max) return f16vec4(0.0);
     uint off = key * kvd + kvo + 4u * c4;
-    if (v_cache) return f16vec4(float16_t(ldkv_v(p.vc, off, HD)), float16_t(ldkv_v(p.vc, off + 1u, HD)),
-                                float16_t(ldkv_v(p.vc, off + 2u, HD)), float16_t(ldkv_v(p.vc, off + 3u, HD)));
-    return f16vec4(float16_t(ldkv_k(p.kc, off, HD)), float16_t(ldkv_k(p.kc, off + 1u, HD)),
-                   float16_t(ldkv_k(p.kc, off + 2u, HD)), float16_t(ldkv_k(p.kc, off + 3u, HD)));
+    uint mode = v_cache ? VKV_MODE : KV_MODE;
+    U16 c = v_cache ? p.vc : p.kc;
+    if (mode == 0u) {
+        U32 w = U32(uint64_t(c) + 2ul * off);
+        return f16vec4(unpackFloat2x16(w.v[0]), unpackFloat2x16(w.v[1]));
+    }
+    uvec2 u = v_cache ? ldkv4_v(c, off, HD) : ldkv4_k(c, off, HD);
+    return f16vec4(unpackFloat2x16(u.x), unpackFloat2x16(u.y));
 }
 
 // One tile whose keys are in skey (written and made visible by the caller's barrier).
