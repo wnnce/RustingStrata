@@ -733,6 +733,13 @@ pub trait Backend: Send {
         self.hc_write(r, out, inj, n, hc, nt, clear)?;
         self.rms_norm_streams(r, w, xn, n, hc, nt, eps)
     }
+    /// Hyper-connection read norms in one launch: `hc_write` of (`out`, `clear`) first when `out` is not 0, then the
+    /// per-stream RMSNorm into `xn`, and `xn` quantized into `xq` (rows of hc n, `quant_xq`'s layout); `cnt`: per-token
+    /// tickets (zeroed u32) as `hc_write_norm`, 0 none. Ok(false): not
+    /// done, the caller runs `hc_write_norm` / `rms_norm_streams` and quantizes elsewhere.
+    fn hc_read_norm_q(&self, _r: u64, _out: u64, _inj: u64, _w: u64, _xn: u64, _n: usize, _hc: usize, _nt: usize, _clear: bool, _eps: f32, _xq: u64, _cnt: u64) -> anyhow::Result<bool> { Ok(false) }
+    /// x = silu(x * sc) over nt rows of n, quantized into xq (`quant_xq`'s layout) in the same launch. Ok(false): not done.
+    fn hc_silu_q(&self, _x: u64, _sc: f32, _n: usize, _nt: usize, _xq: u64) -> anyhow::Result<bool> { Ok(false) }
     /// `hc_mix`, then `quant_xq` of its output into `xq` when `xq` is not 0, in one launch where the backend can.
     fn hc_mix_q(&self, xn: u64, g: u64, out: u64, n: usize, hc: usize, nt: usize, xq: u64) -> anyhow::Result<()> {
         self.hc_mix(xn, g, out, n, hc, nt)?;

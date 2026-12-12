@@ -1400,6 +1400,8 @@ impl<'a> GpuModel<'a> {
         if qsa_on { sizes.extend([("ik", QSA_D), ("iq", QSA_H * QSA_D), ("iqn", QSA_H * QSA_D)]); }
         if c.hc_n > 0 {
             let d = c.hc_n * c.n_embd;
+            // xnq, loq: xn and lo quantized as quant_xq does (int8 rows then f32 scales; floats over-allocate).
+            sizes.extend([("xnq", d), ("loq", c.hc_rank)]);
             sizes.extend([("xn", d), ("lo", c.hc_rank), ("hg", d), ("inj", c.hc_n), ("mo", c.n_embd),
                           ("pk", d), ("pq", d), ("pg", d), ("pn", d), ("pv", c.n_embd), ("emb", c.n_embd)]);
         } else if c.mhc_streams > 0 {
@@ -3558,9 +3560,20 @@ impl<'a> GpuModel<'a> {
     fn hc_read(&self, hr: &HcRead, r: u64, nt: usize, a: &HcAt, pre: Option<(u64, bool)>) -> anyhow::Result<()> {
         let (c, g) = (&self.m.cfg, &self.gpu);
         let (ne, hc, d) = (c.n_embd, c.hc_n, c.hc_n * c.n_embd);
-        match pre {
-            Some((out, clear)) => g.hc_write_norm(r, out, a.inj, hr.norm.ptr, a.xn, ne, hc, nt, clear, c.eps, self.hc_cnt.as_ref().filter(|_| nt <= HC_CNT).map_or(0, |b| b.addr()))?,
-            None => self.gnorm(r, hr.norm.ptr, a.xn, nt)?,
+        let buf = |n: &str| if a.gemm { 0 } else { self.bufs.get(n).map_or(0, |b| b.addr()) };
+        let (xnq, loq) = (buf("xnq"), buf("loq"));
+        // The norms (with the pending hc_write) and xn's quantization in one launch where the backend can: the GEMVs
+        // below then read that xq.
+        let cnt = self.hc_cnt.as_ref().filter(|_| nt <= HC_CNT).map_or(0, |b| b.addr());
+        let normq = xnq != 0 && match pre {
+            Some((out, clear)) => g.hc_read_norm_q(r, out, a.inj, hr.norm.ptr, a.xn, ne, hc, nt, clear, c.eps, xnq, cnt)?,
+            None => g.hc_read_norm_q(r, 0, 0, hr.norm.ptr, a.xn, ne, hc, nt, false, c.eps, xnq, 0)?,
+        };
+        if !normq {
+            match pre {
+                Some((out, clear)) => g.hc_write_norm(r, out, a.inj, hr.norm.ptr, a.xn, ne, hc, nt, clear, c.eps, self.hc_cnt.as_ref().filter(|_| nt <= HC_CNT).map_or(0, |b| b.addr()))?,
+                None => self.gnorm(r, hr.norm.ptr, a.xn, nt)?,
+            }
         }
         let mut silu_done = false;
         match &hr.inject {
@@ -3569,8 +3582,14 @@ impl<'a> GpuModel<'a> {
                 g.gemm_dense(inj, nt, a.xn, d, a.inj, hc, 0)?;
             }
             Some(inj) if nt == 1 && g.gemvq2_silu(&hr.down, inj, a.xn, a.lo, a.inj, 1.0 / hc as f32)? => silu_done = true,
-            Some(inj) => g.gemvq2(&hr.down, inj, a.xn, d, 0, a.lo, a.inj, nt)?,
+            Some(inj) => g.gemvq2(&hr.down, inj, a.xn, d, if normq { xnq } else { 0 }, a.lo, a.inj, nt)?,
             None => self.hmv(a, &hr.down, a.xn, d, a.lo, c.hc_rank, nt)?,
+        }
+        // silu and lo's quantization in one launch where the backend can, then the up GEMV reads that xq.
+        if !silu_done && loq != 0 && g.hc_silu_q(a.lo, 1.0 / hc as f32, c.hc_rank, nt, loq)? {
+            g.gemvq(&hr.up, a.lo, c.hc_rank, loq, a.hg, d, nt)?;
+            g.hc_mix_q(a.xn, a.hg, a.h, ne, hc, nt, a.hq)?;
+            return Ok(());
         }
         if !silu_done { g.hc_silu(a.lo, 1.0 / hc as f32, nt * c.hc_rank)?; }
         self.hmv(a, &hr.up, a.lo, c.hc_rank, a.hg, d, nt)?;

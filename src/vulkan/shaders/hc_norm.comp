@@ -1,0 +1,61 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+// qwen4exp hyper-connection read in one launch, bit for bit hc_write + rms_norm_streams + quant_xq:
+// - with out_ not null, first hc_write: stream c of r[t] += out[t] * 2 sigmoid(inj[t][c] / hc);
+// - then the per-stream RMSNorm (rms_norm's sum order and products): xn[t][c] = rmsnorm(r[t][c]) * w[c];
+// - with q not null, xn[t] (one row of hc n) is also quantized as quant_xq does (gemvn's layout);
+// - clear: out[t] = 0 once every stream has read it.
+// Workgroup (c, t) = stream c of token t; the last stream to finish (ticket cnt[t]) clears out[t] and resets the
+// ticket. Without tickets (cnt null) and with clear, workgroup (0, t) runs the streams in turn.
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer CNT { uint v[]; };
+layout(push_constant) uniform P { F32 r; F32 out_; F32 inj; F32 w; F32 xn; U32 q; CNT cnt; uint n; uint hc; uint clear; float eps; } p;
+shared bool s_last;
+void stream(uint c, uint t, uint tid, bool wr) {
+    uint ro = (t * p.hc + c) * p.n, d = p.hc * p.n, nt = gl_NumWorkGroups.y;
+    if (wr) {
+        float g = 2.0 * sigmoid(fdiv(p.inj.v[t * p.hc + c], float(p.hc)));
+        for (uint i = tid; i < p.n; i += 256) p.r.v[ro + i] += p.out_.v[t * p.n + i] * g;
+    }
+    float s = 0.0;
+    uint i = tid;
+    for (; i + 768 < p.n; i += 1024) {
+        float a = p.r.v[ro + i], b = p.r.v[ro + i + 256], c2 = p.r.v[ro + i + 512], e = p.r.v[ro + i + 768];
+        s += a * a; s += b * b; s += c2 * c2; s += e * e;
+    }
+    for (; i < p.n; i += 256) s += p.r.v[ro + i] * p.r.v[ro + i];
+    float sc = fdiv(1.0, sqrt_(fdiv(block_sum(s), float(p.n)) + p.eps));
+    for (i = tid; i + 768 < p.n; i += 1024) {
+        float v[4];
+        [[unroll]] for (uint j = 0; j < 4; j++) v[j] = p.r.v[ro + i + 256 * j] * sc * p.w.v[c * p.n + i + 256 * j];
+        [[unroll]] for (uint j = 0; j < 4; j++) p.xn.v[ro + i + 256 * j] = v[j];
+    }
+    for (; i < p.n; i += 256) p.xn.v[ro + i] = p.r.v[ro + i] * sc * p.w.v[c * p.n + i];
+    if (uint64_t(p.q) != 0) {
+        memoryBarrierBuffer();
+        barrier();  // quant_x reads the values other invocations wrote
+        quant_x(p.xn, ro, p.n, F32(0ul), 0.0, F32(0ul), p.q, (t * d + c * p.n) / 4, F32(uint64_t(p.q) + nt * d), (t * d + c * p.n) / 32, F32(0ul), 0);
+    }
+}
+void main() {
+    uint t = gl_WorkGroupID.y, tid = gl_LocalInvocationID.x;
+    bool wr = uint64_t(p.out_) != 0, clear = wr && p.clear != 0u;
+    if (clear && uint64_t(p.cnt) == 0) {
+        for (uint c = 0; c < p.hc; c++) { stream(c, t, tid, wr); barrier(); }
+        for (uint i = tid; i < p.n; i += 256) p.out_.v[t * p.n + i] = 0.0;
+        return;
+    }
+    stream(gl_WorkGroupID.x, t, tid, wr);
+    if (clear) {
+        barrier();  // this workgroup's reads of out_[t] are done
+        if (tid == 0u) {
+            memoryBarrierBuffer();
+            s_last = atomicAdd(p.cnt.v[t], 1u) == p.hc - 1u;
+        }
+        barrier();
+        if (s_last) {
+            for (uint i = tid; i < p.n; i += 256) p.out_.v[t * p.n + i] = 0.0;
+            if (tid == 0u) p.cnt.v[t] = 0u;
+        }
+    }
+}

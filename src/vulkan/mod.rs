@@ -18,6 +18,12 @@ const STAGING: usize = 64 << 20;
 /// Staged copies are submitted once this many bytes are queued: a submit per expert matrix costs more than the copy.
 const SUBMIT_BYTES: usize = 4 << 20;
 
+/// STRATA_VK_HC_FUSE=0: the hyper-connection ops run as their separate kernels.
+fn hc_fuse() -> bool {
+    static F: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("STRATA_VK_HC_FUSE").map_or(true, |v| v != "0"));
+    *F
+}
+
 /// SPIR-V of every kernel, from `tools/gen_spirv.sh`.
 const SPV: &[(&str, &[u8])] = &[
     ("add", include_bytes!("spv/add.spv")),
@@ -58,6 +64,9 @@ const SPV: &[(&str, &[u8])] = &[
     ("hc_mix", include_bytes!("spv/hc_mix.spv")),
     ("hc_silu", include_bytes!("spv/hc_silu.spv")),
     ("hc_write", include_bytes!("spv/hc_write.spv")),
+    ("hc_norm", include_bytes!("spv/hc_norm.spv")),
+    ("hc_mixq", include_bytes!("spv/hc_mixq.spv")),
+    ("hc_siluq", include_bytes!("spv/hc_siluq.spv")),
     ("ink_attn", include_bytes!("spv/ink_attn.spv")),
     ("ink_attn_merge", include_bytes!("spv/ink_attn_merge.spv")),
     ("ink_attn_prefill", include_bytes!("spv/ink_attn_prefill.spv")),
@@ -994,6 +1003,9 @@ impl Vk {
         assert!(pc.len() <= 128, "{name}: {} bytes of push constants", pc.len());
         let mut st = self.0.st();
         let p = self.0.pipeline(&mut st, name, spec)?;
+        // STRATA_VK_TRACE=1: every dispatch in order (kernel, grid, the spec constants after the shared ones, batch).
+        static TRACE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_VK_TRACE").is_some());
+        if *TRACE { eprintln!("vktrace {name} {:?} {:?} b{}", groups, spec, st.batch as u8); }
         let cb = self.0.cb(&mut st)?;
         let d = &self.0.dev;
         unsafe {
@@ -1900,6 +1912,42 @@ impl Backend for Vk {
     fn hc_silu(&self, x: u64, sc: f32, n: usize) -> anyhow::Result<()> { self.run("hc_silu", &[], [n.div_ceil(256), 1, 1], &[&x, &sc, &(n as u32)]) }
     fn hc_mix(&self, xn: u64, g: u64, out: u64, n: usize, hc: usize, nt: usize) -> anyhow::Result<()> {
         self.run("hc_mix", &[], [n.div_ceil(256), nt, 1], &[&xn, &g, &out, &(n as u32), &(hc as u32)])
+    }
+    // qwen4exp hyper-connections (hc < 256), one launch each instead of 5 (write + per-stream norms), 2 (mix + quant)
+    // or 2 (silu + quant). STRATA_VK_HC_FUSE=0 keeps the separate kernels.
+    fn hc_read_norm_q(&self, r: u64, out: u64, inj: u64, w: u64, xn: u64, n: usize, hc: usize, nt: usize, clear: bool, eps: f32, xq: u64, cnt: u64) -> anyhow::Result<bool> {
+        if !hc_fuse() || hc >= 256 || n % 8 != 0 { return Ok(false); }
+        // One workgroup per stream and token, the last one clearing out by ticket; without tickets the streams of a
+        // token that clears go in turn in one workgroup.
+        let seq = out != 0 && clear && cnt == 0;
+        self.run("hc_norm", &[self.0.llama], [if seq { 1 } else { hc }, nt, 1], &[&r, &out, &inj, &w, &xn, &xq, &cnt, &(n as u32), &(hc as u32), &(clear as u32), &eps])?;
+        Ok(true)
+    }
+    fn hc_write_norm(&self, r: u64, out: u64, inj: u64, w: u64, xn: u64, n: usize, hc: usize, nt: usize, clear: bool, eps: f32, cnt: u64) -> anyhow::Result<()> {
+        if self.hc_read_norm_q(r, out, inj, w, xn, n, hc, nt, clear, eps, 0, cnt)? { return Ok(()); }
+        self.hc_write(r, out, inj, n, hc, nt, clear)?;
+        self.rms_norm_streams(r, w, xn, n, hc, nt, eps)
+    }
+    fn rms_norm_streams(&self, x: u64, w: u64, out: u64, n: usize, hc: usize, nt: usize, eps: f32) -> anyhow::Result<()> {
+        if self.hc_read_norm_q(x, 0, 0, w, out, n, hc, nt, false, eps, 0, 0)? { return Ok(()); }
+        for c in 0..hc {
+            let o = 4 * (c * n) as u64;
+            self.rms_norm(x + o, hc * n, w + o, out + o, hc * n, n, nt, eps)?;
+        }
+        Ok(())
+    }
+    fn hc_mix_q(&self, xn: u64, g: u64, out: u64, n: usize, hc: usize, nt: usize, xq: u64) -> anyhow::Result<()> {
+        if hc_fuse() && hc < 256 {
+            return self.run("hc_mixq", &[self.0.llama], [n.div_ceil(256), nt, 1], &[&xn, &g, &out, &xq, &(n as u32), &(hc as u32)]);
+        }
+        self.hc_mix(xn, g, out, n, hc, nt)?;
+        if xq != 0 { self.quant_xq(out, n, n, nt, xq)?; }
+        Ok(())
+    }
+    fn hc_silu_q(&self, x: u64, sc: f32, n: usize, nt: usize, xq: u64) -> anyhow::Result<bool> {
+        if !hc_fuse() { return Ok(false); }
+        self.run("hc_siluq", &[self.0.llama], [n.div_ceil(256), nt, 1], &[&x, &xq, &sc, &(n as u32)])?;
+        Ok(true)
     }
     fn hc_write(&self, r: u64, out: u64, inj: u64, n: usize, hc: usize, nt: usize, clear: bool) -> anyhow::Result<()> {
         self.run("hc_write", &[], [n.div_ceil(256), nt, 1], &[&r, &out, &inj, &(n as u32), &(hc as u32), &(clear as u32)])

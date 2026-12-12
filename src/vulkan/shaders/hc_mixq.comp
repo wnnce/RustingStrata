@@ -1,0 +1,21 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+// qwen4exp hc_mix and quant_xq of its output in one launch (hc_mix_q), bit for bit the two kernels: workgroup (x, y) =
+// values 256 x .. of token y, one value an invocation, out[t][i] = sum_{c < hc} xn[t][c n + i] * sigmoid(g[t][c n + i]) / hc,
+// then the first subgroup quantizes the 256 values (quant_x) into q.
+layout(push_constant) uniform P { F32 xn; F32 g; F32 out_; U32 q; uint n; uint hc; } p;
+void main() {
+    uint t = gl_WorkGroupID.y, c0 = gl_WorkGroupID.x * 256, tid = gl_LocalInvocationID.x, i = c0 + tid;
+    if (i < p.n) {
+        uint b = t * p.hc * p.n + i;
+        float s = 0.0;
+        for (uint c = 0; c < p.hc; c++) s += fdiv(p.xn.v[b + c * p.n] * sigmoid(p.g.v[b + c * p.n]), float(p.hc));
+        p.out_.v[t * p.n + i] = s;
+    }
+    if (uint64_t(p.q) == 0) return;
+    memoryBarrierBuffer();
+    barrier();
+    if (tid < 32u)
+        quant_x(p.out_, t * p.n + c0, min(256u, p.n - c0), F32(0ul), 0.0, F32(0ul), p.q, (t * p.n + c0) / 4, F32(uint64_t(p.q) + gl_NumWorkGroups.y * p.n), (t * p.n + c0) / 32, F32(0ul), 0);
+}
