@@ -1,0 +1,107 @@
+#version 460
+// gemm_f2 with packed f16 products (STRATA_VK_GEMMH=1): x and the decoded weights go to shared memory as f16, and
+// each invocation's 8 x 8 outputs take v_pk_fma_f16 (twice the f32 FMA rate on RDNA1) into f16 partial sums over
+// one 16-deep K step, which are then added into f32 accumulators. Everything else (tiles, split K, loads, epilogue)
+// is gemm_f2's.
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+#include "common.glsl"
+#define SHARED_TABLES
+#include "deq.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64 { uint64_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
+layout(push_constant) uniform P { U64 tiles; uint64_t wd; V4 x; I32 xrow; F32 y; uint nd; uint xs; uint ys; uint rows; uint nk; uint act; float sc; } p;  // nk: K steps of 64 (cols / 64)
+layout(constant_id = 5) const uint BM = 128;  // positions per workgroup: 128, or 64 for tile lists (expert tiles are
+                                              // mostly part full: each 128-tile runs as two halves, an empty hf exits)
+const uint BN = 128, BK = 16, AP = BM + 4, BP = BN + 4, TM = BM / 16, XQ = BM / 64;
+shared f16vec4 As4[BK * AP / 4];   // x: [k][position], f16
+shared f16vec4 Bs4[BK * BP / 4];   // w: [k][row], f16
+
+void main() {
+    uint tid = gl_LocalInvocationID.x, n0 = gl_WorkGroupID.x * BN;
+    uint m0, cnt;
+    U8 wt;
+    if (uint64_t(p.tiles) != 0) {
+        uint ti = BM == 64 ? gl_WorkGroupID.y >> 1 : gl_WorkGroupID.y, hf = BM == 64 ? gl_WorkGroupID.y & 1u : 0u;
+        uint64_t t = p.tiles.v[2 * ti + 1];
+        wt = U8(p.tiles.v[2 * ti]); m0 = uint(t) + 64u * hf; cnt = uint(t >> 32);
+        cnt = cnt > 64u * hf ? min(BM, cnt - 64u * hf) : 0u;
+        if (cnt == 0u) return;  // uniform: the workgroup's hf of the tile is empty
+    } else {
+        wt = U8(p.wd); m0 = gl_WorkGroupID.y * BM; cnt = min(BM, p.nd - m0);
+    }
+    load_tables();
+    uint nks = p.nk * 4;  // K steps of 16
+    uint nkl = (nks + gl_NumWorkGroups.z - 1) / gl_NumWorkGroups.z, k0 = gl_WorkGroupID.z * nkl, k1 = min(nks, k0 + nkl), kz = gl_WorkGroupID.z;
+    uint rb = rowb(p.nk * 64);
+
+    // Loads of one step: x as 2 vec4 per invocation (position xm[q], k 4 xk .. 4 xk + 3), w as one 8-value group
+    // (row wn, k 8 wg .. 8 wg + 7).
+    uint xk = tid & 3u, xbase[XQ];
+    [[unroll]] for (uint q = 0; q < XQ; q++) {
+        uint m = (tid >> 2) + 64u * q;
+        xbase[q] = m < cnt ? ((uint64_t(p.xrow) != 0 ? uint(p.xrow.v[m0 + m]) : m0 + m) * p.xs) / 4 + xk : ~0u;
+    }
+    uint wn = tid >> 1, wg = tid & 1u;
+    bool wlive = n0 + wn < p.rows;
+    vec4 xr[XQ];
+    float wr[8];
+
+    uint tx = tid & 15u, ty = tid >> 4;
+    bool live = (WARP * 2u * TM) < cnt;  // this subgroup's 2 TM positions: any inside the tile
+    float acc[TM][8];
+    [[unroll]] for (uint i = 0; i < TM; i++) [[unroll]] for (uint j = 0; j < 8; j++) acc[i][j] = 0.0;
+
+    // prefetch step k0
+    if (k0 < k1) {
+        [[unroll]] for (uint q = 0; q < XQ; q++) xr[q] = xbase[q] != ~0u ? p.x.v[xbase[q] + k0 * 4u] : vec4(0.0);
+        if (wlive) deq8(wt, (n0 + wn) * rb + (k0 / 16u) * SBB, (k0 % 16u) * 2u + wg, wr);
+        else [[unroll]] for (uint i = 0; i < 8; i++) wr[i] = 0.0;
+    }
+    for (uint kb = k0; kb < k1; kb++) {
+        barrier();  // the previous step's products are done with As4 / Bs4
+        [[unroll]] for (uint q = 0; q < XQ; q++) {
+            uint m = (tid >> 2) + 64u * q;
+            [[unroll]] for (uint e = 0; e < 4; e++) {
+                uint k = 4u * xk + e;
+                As4[(k * AP + m) / 4][m & 3u] = float16_t(xr[q][e]);
+            }
+        }
+        [[unroll]] for (uint i = 0; i < 8; i++) {
+            uint k = 8u * wg + i;
+            Bs4[(k * BP + wn) / 4][wn & 3u] = float16_t(wr[i]);
+        }
+        barrier();
+        if (kb + 1 < k1) {
+            uint kn = kb + 1;
+            [[unroll]] for (uint q = 0; q < XQ; q++) xr[q] = xbase[q] != ~0u ? p.x.v[xbase[q] + kn * 4u] : vec4(0.0);
+            if (wlive) deq8(wt, (n0 + wn) * rb + (kn / 16u) * SBB, (kn % 16u) * 2u + wg, wr);
+        }
+        if (live) {
+            f16vec2 h[TM][4];
+            [[unroll]] for (uint i = 0; i < TM; i++) [[unroll]] for (uint j = 0; j < 4; j++) h[i][j] = f16vec2(0.0hf);
+            [[unroll]] for (uint k = 0; k < BK; k++) {
+                float16_t a[TM];
+                [[unroll]] for (uint g = 0; g < TM / 4; g++) { f16vec4 av = As4[(k * AP) / 4 + (TM / 4) * ty + g]; a[4 * g] = av.x; a[4 * g + 1] = av.y; a[4 * g + 2] = av.z; a[4 * g + 3] = av.w; }
+                f16vec4 b0 = Bs4[(k * BP) / 4 + tx], b1 = Bs4[(k * BP) / 4 + 16u + tx];
+                f16vec2 b[4] = f16vec2[4](b0.xy, b0.zw, b1.xy, b1.zw);
+                [[unroll]] for (uint i = 0; i < TM; i++) [[unroll]] for (uint j = 0; j < 4; j++) h[i][j] = fma(f16vec2(a[i]), b[j], h[i][j]);
+            }
+            [[unroll]] for (uint i = 0; i < TM; i++) [[unroll]] for (uint j = 0; j < 4; j++) {
+                acc[i][2 * j] += float(h[i][j].x); acc[i][2 * j + 1] += float(h[i][j].y);
+            }
+        }
+    }
+    if (!live) return;
+    [[unroll]] for (uint i = 0; i < TM; i++) {
+        uint m = TM * ty + i;
+        if (m >= cnt) break;
+        [[unroll]] for (uint j = 0; j < 8; j++) {
+            uint n = n0 + (j < 4u ? 4u * tx + j : 64u + 4u * tx + (j - 4u));
+            if (n >= p.rows) continue;
+            uint o = (kz * p.nd + m0 + m) * p.ys + n;
+            float v = acc[i][j] * p.sc;
+            p.y.v[o] = p.act == 0 ? v : p.act == 1 ? silu(p.y.v[o]) * v : p.y.v[o] + v;
+        }
+    }
+}

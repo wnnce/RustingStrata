@@ -48,6 +48,8 @@ const SPV: &[(&str, &[u8])] = &[
     ("gemm_f_dp", include_bytes!("spv/gemm_f_dp.spv")),
     ("gemm_f2", include_bytes!("spv/gemm_f2.spv")),
     ("gemm_f2_e", include_bytes!("spv/gemm_f2.spv")),  // the same kernel for tile lists (experts), its own profile line
+    ("gemm_h", include_bytes!("spv/gemm_h.spv")),
+    ("gemm_h_e", include_bytes!("spv/gemm_h.spv")),
     ("gemm_fs", include_bytes!("spv/gemm_fs.spv")),
     ("gemmi", include_bytes!("spv/gemmi.spv")),
     ("gemmi_16", include_bytes!("spv/gemmi_16.spv")),
@@ -911,6 +913,16 @@ impl Inner {
     fn pipeline(&self, st: &mut State, name: &'static str, spec: &[u32]) -> anyhow::Result<vk::Pipeline> {
         if let Some(&p) = st.pipes.get(&(name, spec.to_vec())) { return Ok(p); }
         let code = SPV.iter().find(|s| s.0 == name).with_context(|| format!("no Vulkan kernel {name}"))?.1;
+        // STRATA_VK_SPV_DIR=<dir>: takes <dir>/<file>.spv when it exists (an alias such as gemm_f2_e reads the file of
+        // the kernel it shares its SPIR-V with), so a shader change needs only glslc, not a rebuild.
+        let owned: Vec<u8>;
+        let code: &[u8] = match std::env::var_os("STRATA_VK_SPV_DIR") {
+            Some(d) => {
+                let file = SPV.iter().find(|s| std::ptr::eq(s.1, code)).map_or(name, |s| s.0);
+                match std::fs::read(std::path::Path::new(&d).join(format!("{file}.spv"))) { Ok(b) => { owned = b; &owned } Err(_) => code }
+            }
+            None => code,
+        };
         // One choke point for Workgroup shared memory: the driver creates such a pipeline and faults at dispatch.
         spv_smem::check_shared_memory(name, spec, self.kv_k_mode, self.kv_v_mode, self.smem_limit)?;
         let words = ash::util::read_spv(&mut std::io::Cursor::new(code))?;
@@ -1162,6 +1174,11 @@ impl Vk {
             // STRATA_VK_GEMM2=0 keeps gemm_f_dp.
             static GEMM2: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("STRATA_VK_GEMM2").map_or(true, |v| v != "0"));
             if !self.0.coop && *GEMM2 {
+                // Packed f16 products (gemm_h) in place of gemm_f2's f32 ones; STRATA_VK_GEMMH=0 keeps gemm_f2.
+                // RX 5700, Qwen4-35B-A3B: prefill 4K / 16K / 32K 522 / 561 / 525 -> 528 / 588 / 573 tok/s, KLD vs
+                // llama.cpp 0.0212 -> 0.0209 (rel err of one GEMM vs exact f32 ~6e-4, vs ~2e-4 for int8 x).
+                static GEMMH: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("STRATA_VK_GEMMH").map_or(true, |v| v != "0"));
+                let (k2, k2e) = if *GEMMH { ("gemm_h", "gemm_h_e") } else { ("gemm_f2", "gemm_f2_e") };
                 let g2 = [rows.div_ceil(128), grid[1], 1];
                 let wgs = g2[0] * g2[1];
                 // Few workgroups and a long K (Qwen4's hyper-connection inject: 260 rows, 8192 columns): split K into
@@ -1172,7 +1189,7 @@ impl Vk {
                     if ks > 1 {
                         let scr = self.5.get_or_init(|| self.alloc(SPLIT_SCR).expect("split-K scratch")).addr();
                         let args: [&dyn Arg; 12] = [&tiles, &wd, &x, &xrow, &scr, &(nd as u32), &(x_stride as u32), &(rows as u32), tail[0], tail[1], &0i32, tail[3]];
-                        self.run("gemm_f2", &[&spec[..], &[128u32]].concat(), [g2[0], g2[1], ks], &args)?;
+                        self.run(k2, &[&spec[..], &[128u32]].concat(), [g2[0], g2[1], ks], &args)?;
                         return self.run("gemm_red", &[], [(rows * nd).div_ceil(256), 1, 1],
                             &[&scr, &y, &(rows as u32), &(nd as u32), &(y_stride as u32), &(ks as u32), &act]);
                     }
@@ -1181,9 +1198,9 @@ impl Vk {
                 // Tile lists (experts): 64 positions a workgroup, each 128-tile as two halves.
                 if tiles != 0 {
                     let spec64 = [&spec[..], &[64u32]].concat();
-                    return self.run("gemm_f2_e", &spec64, [g2[0], 2 * g2[1], 1], &args);
+                    return self.run(k2e, &spec64, [g2[0], 2 * g2[1], 1], &args);
                 }
-                return self.run("gemm_f2", &[&spec[..], &[128u32]].concat(), g2, &args);
+                return self.run(k2, &[&spec[..], &[128u32]].concat(), g2, &args);
             }
             // gemm_f_dp with few workgroups and a long K (Qwen4's hyper-connection inject: 260 rows, 8192 columns):
             // split K over ks workgroups into the split-K scratch, then gemm_red sums the slices (as gemmi_s).
@@ -1243,6 +1260,7 @@ fn gemv_cols(llama: u32, ty: GgmlType, cols: usize) -> anyhow::Result<u32> {
 #[allow(unused_variables)]
 impl Backend for Vk {
     fn name(&self) -> &'static str { "vulkan" }
+    fn simt_gemm(&self) -> bool { !self.0.coop }
     // The int8 GEMM runs only with int8 cooperative matrices or dot products (`gemm_raw`); tests pick the reference by it.
     fn mmq(&self, ty: GgmlType) -> bool { (self.0.coop_i8 != 0 || self.0.dp4) && crate::cuda::Gpu::mmq(ty) }
     fn device(&self) -> String {

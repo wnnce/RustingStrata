@@ -304,6 +304,9 @@ pub trait Backend: Send {
     /// Whether this backend runs the Volta (sm_70) CUDA fallbacks, whose kernels sum the same f16 products in
     /// another order than `mma.sync`. A cross-backend comparison against or from such a backend is by tolerance.
     fn volta(&self) -> bool { false }
+    /// The prefill GEMM runs on SIMT cores in its own order and precision (Vulkan without cooperative matrices:
+    /// gemm_h's f16 products, or gemm_f2's exact f32), so tests compare it by a looser tolerance.
+    fn simt_gemm(&self) -> bool { false }
     /// Zeroed host memory of `words` u32 that kernels read and write at the `Buf` address. The host pointer is
     /// valid while the `Buf` lives.
     fn host_mailbox(&self, words: usize) -> anyhow::Result<(Buf, *mut u32)>;

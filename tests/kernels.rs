@@ -379,6 +379,10 @@ fn f16_in(bk: &str, v: f32) -> f32 {
     if bk == "vulkan" && std::env::var_os("STRATA_VK_F16_TRUNC").is_some() { f16tz(v) } else { f16r(v) }
 }
 
+/// Rel err bound for a SIMT prefill GEMM (`Backend::simt_gemm`): gemm_h rounds x and the weights to f16 and sums 16
+/// products in f16 (~6e-4 from the exact product), gemm_f2 is exact f32 (~5e-4 from the f16-operand reference).
+const SIMT_TOL: f32 = 2e-3;
+
 /// Tensor-core GEMM over a tile list matches per-row dot products, for every type, with a gathered X and partial
 /// tiles. Types on the int8 path (`Backend::mmq`, i.e. `Gpu::mmq` gated on the device) see X as int8 per 32 (as the
 /// GEMV path does), the others fp16 inputs.
@@ -441,7 +445,7 @@ fn gemm_matches_reference_for_every_type() {
             let e = rel_l2(&got, &want);
             let e32 = rel_l2(&got, &want32);
             eprintln!("{:8} {name}: gemm rel err {e:.2e} (vs exact f32 {e32:.2e})", ty.name());
-            assert!(e <= 1e-4 || e32 <= 1e-5, "{} gemm ({name}): rel err {e}, vs exact f32 {e32}", ty.name());
+            assert!(e <= 1e-4 || e32 <= 1e-5 || (gpu.simt_gemm() && e32 <= SIMT_TOL), "{} gemm ({name}): rel err {e}, vs exact f32 {e32}", ty.name());
             // Vulkan without cooperative matrices sums the f16 products in another order than mma.sync.
             if bk == "vulkan" && !int8 && std::env::var_os("STRATA_VK_NO_COOP").is_some() { continue; }
             // Cross-backend: bit for bit between backends on the same GEMM math and f16 operands, except by tolerance
@@ -1775,7 +1779,7 @@ fn gemv_partial_superblocks_and_q2_0() {
                     }
                 }
                 let e = rel_l2(&down::<f32>(gpu, &dym), &want);
-                assert!(e <= 1e-4, "{what}: gemm rel err {e}");
+                assert!(e <= if gpu.simt_gemm() { SIMT_TOL } else { 1e-4 }, "{what}: gemm rel err {e}");
             }
         }
         // swiglu_q on rows of 640: the bytes quant_xq gives for swiglu's output.
@@ -1964,7 +1968,7 @@ fn vulkan_type_matrix() {
                     }
                 }
                 let e = rel_l2(&down::<f32>(gpu, &dym), &want);
-                if e > 1e-4 { gemm_dense = "fail"; note = format!("gemm_dense rel err {e}: {note}"); }
+                if e > if gpu.simt_gemm() { SIMT_TOL } else { 1e-4 } { gemm_dense = "fail"; note = format!("gemm_dense rel err {e}: {note}"); }
             }
             Err(e) if not_impl(&e) => { gemm_dense = "unsupported"; note = format!("gemm_dense: {e:#}"); }
             Err(e) => panic!("{}: gemm_dense: {e:#}", ty.name()),
@@ -1989,7 +1993,7 @@ fn vulkan_type_matrix() {
                     }
                 }
                 let e = rel_l2(&got, &want);
-                if e > 1e-4 { gemm = "fail"; note = format!("gemm rel err {e}: {note}"); }
+                if e > if gpu.simt_gemm() { SIMT_TOL } else { 1e-4 } { gemm = "fail"; note = format!("gemm rel err {e}: {note}"); }
             }
             Err(e) if not_impl(&e) => { gemm = "unsupported"; note = format!("gemm: {e:#}"); }
             Err(e) => panic!("{}: gemm: {e:#}", ty.name()),
@@ -2144,7 +2148,7 @@ fn f16_weight_uploads_as_f32() {
         }).collect();
         let e = rel_l2(&down::<f32>(gpu, &dy), &wantg);
         eprintln!("{bk}: gemm_dense rel err {e:.2e}");
-        assert!(e <= 1e-5, "{bk} gemm_dense rel err {e}");
+        assert!(e <= if gpu.simt_gemm() { SIMT_TOL } else { 1e-5 }, "{bk} gemm_dense rel err {e}");
     }
 }
 
@@ -2729,7 +2733,7 @@ fn tensor_scale_applies_to_all_gpu_ops() {
                     _ => y0 + v,
                 }).collect();
                 let e = rel_l2(&got_m, &want_m);
-                assert!(e <= 5e-4, "{bk} {} gemm_dense act={act} scaled: rel err {e}", ty.name());
+                assert!(e <= if g.simt_gemm() { SIMT_TOL } else { 5e-4 }, "{bk} {} gemm_dense act={act} scaled: rel err {e}", ty.name());
             }
         }
     }
